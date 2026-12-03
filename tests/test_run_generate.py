@@ -261,3 +261,80 @@ def test_resolve_model_returns_none_for_claude(
     monkeypatch.setenv("CODEX_HOME", str(fake_home))
 
     assert _resolve_model(_make_args(cli="claude")) is None
+
+
+# ---------------------------------------------------------------------------
+# V2 Operator + Collection support in _collect_items
+# ---------------------------------------------------------------------------
+
+
+def test_collect_items_v2_collection_and_operator() -> None:
+    fixture_dir = PROJECT_ROOT / "tests" / "fixtures" / "v2_dataset"
+    timestamp = "20260416-120000"
+
+    items = _collect_items(
+        _make_args(
+            data_dir=fixture_dir,
+            collection="demo_llm_h20_bf16_tp2_prefill",
+            operator="rms_norm_bf16",
+        ),
+        timestamp=timestamp,
+    )
+
+    assert items == [
+        (
+            (
+                fixture_dir
+                / "collections"
+                / "demo_llm_h20_bf16_tp2_prefill"
+                / "operators"
+                / "rms_norm_bf16"
+            ).resolve(),
+            DEFAULT_OUTPUT_ROOT
+            / "demo_llm_h20_bf16_tp2_prefill"
+            / "rms_norm_bf16"
+            / timestamp
+            / GENERATED_KERNEL_FILENAME,
+        )
+    ]
+
+
+def test_collect_items_v2_all_under_output_dir(tmp_path: Path) -> None:
+    fixture_dir = PROJECT_ROOT / "tests" / "fixtures" / "v2_dataset"
+    out_dir = tmp_path / "batch_out"
+
+    items = _collect_items(
+        _make_args(data_dir=fixture_dir, output_dir=out_dir, run_all=True),
+        timestamp="20260416-120000",
+    )
+
+    assert len(items) == 3
+    rel_outs = sorted(out.relative_to(out_dir).as_posix() for _, out in items)
+    assert rel_outs == [
+        "demo_llm_h20_bf16_tp2_decode/rms_norm_bf16/generated_kernel.py",
+        "demo_llm_h20_bf16_tp2_prefill/rms_norm_bf16/generated_kernel.py",
+        "demo_llm_h20_bf16_tp2_prefill/silu_and_mul_bf16/generated_kernel.py",
+    ]
+
+
+def test_collect_items_v2_ambiguous_operator_requires_collection() -> None:
+    fixture_dir = PROJECT_ROOT / "tests" / "fixtures" / "v2_dataset"
+
+    with pytest.raises(ValueError, match="appears in multiple collections"):
+        _collect_items(
+            _make_args(data_dir=fixture_dir, operator="rms_norm_bf16"),
+            timestamp="20260416-120000",
+        )
+
+
+def test_collect_items_v2_unique_operator_resolves_without_collection() -> None:
+    fixture_dir = PROJECT_ROOT / "tests" / "fixtures" / "v2_dataset"
+
+    items = _collect_items(
+        _make_args(data_dir=fixture_dir, operator="silu_and_mul_bf16"),
+        timestamp="20260416-120000",
+    )
+
+    assert len(items) == 1
+    assert items[0][0].name == "silu_and_mul_bf16"
+    assert items[0][0].parents[1].name == "demo_llm_h20_bf16_tp2_prefill"

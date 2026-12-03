@@ -32,10 +32,19 @@ start an evaluation, the subprocess fails abnormally, or the result artifacts ar
 | `validation_mode` | enum | Optional | `full`, `correctness_only`, or `performance_only`; defaults to `full`. |
 | `input` | path | Required in candidate and ABBA modes | Candidate Python file; must not be set in Torch compile mode. |
 | `baseline_input` | path | Required in ABBA mode | Baseline A Python file. `input` is candidate B. Supplying `--baseline-input` selects ABBA mode. |
-| `shape_ids` | list of strings, comma-separated string, or `@file` | Optional | Explicit subset of original `shapes.json` IDs. Omit to evaluate every shape. |
-| `reference_dir` | path | Always | Reference directory. Must contain `reference.py`, `input.py`, `shapes.json`, and `metadata.json`. |
+| `shape_ids` | list of strings, comma-separated string, or `@file` | Optional | Explicit subset of original `shape_cases.json` (V2) or `shapes.json` (V1) IDs. Omit to evaluate every shape. |
+| `reference_dir` | path | Required unless `collection` + `operator` are set | Either a V2 collection appearance directory (`data/collections/<cid>/operators/<op>`) or a legacy V1 flat operator directory containing `reference.py`, `input.py`, `shapes.json`, and `metadata.json`. |
+| `collection` | string | Required with `operator` when omitting `reference_dir` | V2 collection ID under `<data_dir>/collections/`. Mutually exclusive with `reference_dir`. |
+| `operator` | string | Required with `collection` when omitting `reference_dir` | V2 operator ID under `<data_dir>/collections/<collection>/operators/`. Mutually exclusive with `reference_dir`. |
+| `data_dir` | path | Optional | Dataset root directory for `collection` + `operator` selectors (defaults to `data`). |
 | `output` | path | Always | Root directory for evaluation artifacts. |
 | `checkpoint_dir` | path | Optional | Root directory for correctness/performance checkpoints. |
+
+For V2 targets:
+- Artifact directories use `<output>/<timestamp>/<collection>__<operator>/` to avoid collisions when the same shared operator is evaluated across multiple collections.
+- `eval_result.json["kernel"]` includes `"collection"`, `"operator"`, `"id": "<collection>/<operator>"`, `"name": "<operator>"`, and `"dtype"` (resolved from `metadata.json` `cases[*].dtype_compute`).
+- `shape_selection.source_hashes` hashes `reference.py` (from `data/operators/<op>/`), `input.py` (collection-local or shared fallback), `shape_cases.json`, `metadata.json`, and `collection.json`.
+- Ray Data distribution (`distribution="ray_data"`) automatically snapshots the required V2 mini-tree (`operators/<op>/`, `collections/<cid>/collection.json`, and `collections/<cid>/operators/<op>/`) to workers.
 
 The candidate file must expose `class Model`.
 
