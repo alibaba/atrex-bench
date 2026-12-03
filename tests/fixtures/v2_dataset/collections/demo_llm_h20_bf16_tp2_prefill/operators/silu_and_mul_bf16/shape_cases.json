@@ -1,0 +1,9 @@
+{
+  "0": {
+    "init_kwargs": {},
+    "input_kwargs": {
+      "num_tokens": 32,
+      "intermediate_size": 256
+    }
+  }
+}

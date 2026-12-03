@@ -1,0 +1,59 @@
+digraph v2_architecture_and_isolation {
+  graph [rankdir=TB, bgcolor="white", pad=0.35, nodesep=0.4, ranksep=0.55,
+         fontname="Helvetica", fontsize=18,
+         label="Atrex-Bench V2: Operator + Collection Layout, Anti-Leak Boundary, and Fail-Closed Paths",
+         labelloc=t];
+  node [shape=box, style="rounded,filled", fillcolor="#edf4fb", color="#446683",
+        fontname="Helvetica", fontsize=12, margin="0.16,0.11"];
+  edge [fontname="Helvetica", fontsize=10, color="#536577"];
+
+  subgraph cluster_dataset {
+    label="1. Two-Tier V2 Dataset Root (data/)";
+    style="rounded,dashed";
+    color="#8aa1b5";
+    shared_op [label="Shared Operator Layer\ndata/operators/<op>/\n• reference.py ONLY (pure PyTorch Model)\nNo input.py fallback · reused across collections"];
+    col_prefill [label="Collection A (e.g. prefill)\ndata/collections/<cid_a>/\n• collection.json (model/stage/HW/TP/DP/EP)\n• operators/<op>/input.py, shape_range.json\n• operators/<op>/{shape_cases,metadata,roofline}.json"];
+    col_decode [label="Collection B (e.g. decode)\ndata/collections/<cid_b>/\n• collection.json (distinct stage/traffic)\n• operators/<op>/input.py, shape_range.json\n• operators/<op>/{shape_cases,metadata,roofline}.json"];
+    shared_op -> col_prefill [label="reused reference.py"];
+    shared_op -> col_decode [label="reused reference.py"];
+  }
+
+  subgraph cluster_gen {
+    label="2A. Generation Session (Agent-Visible Surface ONLY)";
+    style="rounded,filled";
+    fillcolor="#f4fbf7";
+    color="#3d7a5a";
+    cleanup [label="scripts/cleanup_for_generation.py\n1. Remove .git FIRST (dir / worktree file / symlink)\n2. Strip all hidden files & nested .git\n3. Keep ONLY reference.py, input.py, shape_range.json, prompt/", fillcolor="#f3edf8", color="#6b5082"];
+    staging [label="generate.py::stage_generation_access()\nAllowlist copy → temp workspace input/\nPrompt uses workspace-relative input/reference.py\n_copy_stage_entry blocks hidden files via --stage-path", fillcolor="#e7f4ed", color="#3d7a5a"];
+    agent [label="Code-Gen Agent Workspace\nSees ONLY: input/{reference.py, input.py, shape_range.json}\n+ prompt/{template, constraints.md}\nOutputs: generated_kernel.py", fillcolor="#e7f4ed", color="#3d7a5a"];
+    cleanup -> staging [label="stripped clone"];
+    staging -> agent [label="isolated temp dir"];
+  }
+
+  subgraph cluster_eval {
+    label="2B. Separate Evaluation Session (Full Repo — Hidden Ground Truth)";
+    style="rounded,filled";
+    fillcolor="#fffaf0";
+    color="#9e7322";
+    resolver [label="dataset/resolver.py::resolve_reference_bundle()\nResolves (--collection, --operator) or V2/V1 --reference-dir\nRejects V2 symlinks & path traversal", fillcolor="#fff3d8", color="#9e7322"];
+    evaluator [label="run_eval / sdk / shards / ray_data / roofline.py\nConsumes hidden shape_cases.json, collection.json,\nmetadata.json, roofline.json, optional solution.py\nArchives replayable reference_v2/ tree", fillcolor="#fff3d8", color="#9e7322"];
+    resolver -> evaluator [label="ResolvedReferenceBundle"];
+  }
+
+  subgraph cluster_failures {
+    label="3. Fail-Closed Rejection & Integrity Paths";
+    style="rounded,dashed";
+    color="#a83b3b";
+    fail_val [label="Dataset Validation Gate\ndataset/validation.py::validate_dataset\nRejects schema/AST/range/dup/private-leak/HW errors\n→ ValidationError (exit 1)", fillcolor="#fdecea", color="#a83b3b"];
+    fail_sym [label="Path & Symlink Containment\nresolver.py::_reject_symlink (V2)\nray_data.py::_safe_bundle_relative_path\n→ ValueError", fillcolor="#fdecea", color="#a83b3b"];
+    fail_stage [label="Anti-Leak Staging Guards\ngenerate.py::_assert_not_symlink & _copy_stage_entry\ncleanup_for_generation.py (symlinked kept file)\n→ ValueError / RuntimeError (.git already removed)", fillcolor="#fdecea", color="#a83b3b"];
+  }
+
+  col_prefill -> cleanup [label="clone for generation"];
+  col_prefill -> resolver [label="full clone for eval"];
+  col_decode -> resolver [label="full clone for eval"];
+  shared_op -> fail_val [style=dashed, label="CI / pre-commit gate"];
+  resolver -> fail_sym [style=dashed, label="V2 symlink / traversal"];
+  staging -> fail_stage [style=dashed, label="hidden file / symlink"];
+  cleanup -> fail_stage [style=dashed, label="kept symlink abort"];
+}

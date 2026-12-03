@@ -1,23 +1,24 @@
 ---
 import Layout from '../../layouts/Layout.astro';
 import operatorData from '../../data/operators.json';
+import { siteConfig } from '../../config';
 import { createHighlighter } from 'shiki';
 
 const highlighter = await createHighlighter({
   themes: ['github-dark-dimmed'],
-  langs: ['python'],
+  langs: ['python', 'json'],
 });
 
-function highlight(code: string): string {
+function highlight(code: string, lang: 'python' | 'json' = 'python'): string {
   if (!code.trim()) return '';
   return highlighter.codeToHtml(code.replace(/\n$/, ''), {
-    lang: 'python',
+    lang,
     theme: 'github-dark-dimmed',
   });
 }
 
 export function getStaticPaths() {
-  const { operators } = operatorData as any;
+  const { operators = [] } = operatorData as any;
   return operators.map((op: any) => ({
     params: { id: op.id },
     props: { op },
@@ -25,22 +26,27 @@ export function getStaticPaths() {
 }
 
 const { op } = Astro.props as { op: any };
-const { hardware, hardware_specs } = operatorData as any;
-import { siteConfig } from '../../config';
-
-const hwShort = siteConfig.hwShort;
-const defaultHw = siteConfig.defaultHw;
-const details = op.shape_details || {};
-const shapeIds = Object.keys(details).sort((a, b) => parseInt(a) - parseInt(b));
+const { hardware = [], collections = [] } = operatorData as any;
 const hwList = hardware as string[];
-const hwLabels = hwList.map((hw: string) => hwShort[hw] || hw);
-
+const validCollectionIds = new Set((collections as any[]).map((c) => c.id));
+const hwShort = siteConfig.hwShort;
+const defaultHw = hwList.includes(siteConfig.defaultHw) ? siteConfig.defaultHw : (hwList[0] || '');
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const appearances = (op.appearances || []) as any[];
+
+function compareShapeIds(a: string, b: string): number {
+  const aNum = /^\d+$/.test(a);
+  const bNum = /^\d+$/.test(b);
+  if (aNum && bNum) return Number(a) - Number(b);
+  if (aNum) return -1;
+  if (bNum) return 1;
+  return a.localeCompare(b);
+}
 
 function dtypeBadge(dtype: string) {
   if (dtype === 'bf16') return 'badge-bf16';
   if (dtype === 'fp16') return 'badge-fp16';
-  if (dtype.startsWith('fp8')) return 'badge-fp8';
+  if (dtype?.startsWith('fp8')) return 'badge-fp8';
   if (dtype === 'fp32') return 'badge-fp32';
   return 'badge-int32';
 }
@@ -50,58 +56,47 @@ function fmtTime(us: number | null | undefined): string {
   return us >= 1000 ? (us / 1000).toFixed(2) + ' ms' : us.toFixed(2) + ' us';
 }
 
-function getProdUs(sid: string): number | null {
-  const prodMap = details[sid]?.prod_us;
-  if (!prodMap || typeof prodMap !== 'object') return null;
-  for (const sku of hwList) {
-    if (prodMap[sku] != null) return prodMap[sku];
-  }
-  return null;
-}
-
 function fmtS(sol: number | null | undefined, prod: number | null | undefined): string {
   if (sol == null || prod == null || prod === 0) return '—';
   return ((sol / prod) * 100).toFixed(1) + '%';
-}
-
-function sClass(sol: number | null | undefined, prod: number | null | undefined): string {
-  if (sol == null || prod == null || prod === 0) return 'text-gray-600';
-  const s = sol / prod;
-  if (s >= 1.0) return 'text-white font-semibold';
-  if (s >= 0.33) return 'text-emerald-400';
-  if (s >= 0.125) return 'text-amber-400';
-  return 'text-red-400';
 }
 
 function fmtVal(v: any): string {
   if (v == null) return '—';
   if (Array.isArray(v)) {
     if (v.length === 0) return '[]';
-    const uniq = [...new Set(v)];
-    if (uniq.length === 1) return `[${uniq[0]}] × ${v.length}`;
     if (v.length > 8) return `[${v.slice(0, 4).join(', ')}, …] (${v.length})`;
     return `[${v.join(', ')}]`;
   }
+  if (typeof v === 'object') return JSON.stringify(v);
   return String(v);
 }
 
-const kwargKeys: string[] = [];
-if (shapeIds.length > 0) {
-  const ik = details[shapeIds[0]]?.input_kwargs || {};
-  for (const k of Object.keys(ik)) {
-    kwargKeys.push(k);
+const refHtml = op.reference_code ? highlight(op.reference_code, 'python') : '';
+const renderedAppearances = appearances.map((app: any) => {
+  const details = app.shape_details || {};
+  const shapeIds = Object.keys(details).sort(compareShapeIds);
+  const kwargSet = new Set<string>();
+  for (const sid of shapeIds) {
+    const ik = details[sid]?.input_kwargs || {};
+    for (const k of Object.keys(ik)) kwargSet.add(k);
   }
-}
-
-const refHtml = op.reference_code ? highlight(op.reference_code) : '';
-const inputHtml = op.input_code ? highlight(op.input_code) : '';
-const importanceStr = (op.importance * 100).toFixed(1) + '%';
+  const kwargKeys = Array.from(kwargSet);
+  return {
+    ...app,
+    details,
+    shapeIds,
+    kwargKeys,
+    inputHtml: app.input_code ? highlight(app.input_code, 'python') : '',
+    shapeRangeHtml: app.shape_range
+      ? highlight(JSON.stringify(app.shape_range, null, 2), 'json')
+      : '',
+  };
+});
 ---
 
 <Layout title={`${op.name} — Atrex-Bench`}>
   <div class="page-container pt-10 pb-20">
-
-    <!-- Breadcrumb -->
     <nav class="mb-8">
       <a href={`${base}/data`} class="text-gray-500 hover:text-white text-sm transition-colors">
         &larr; Data
@@ -110,93 +105,172 @@ const importanceStr = (op.importance * 100).toFixed(1) + '%';
 
     <!-- Header -->
     <div class="mb-10">
-      <div class="flex items-baseline gap-3 mb-2">
-        <span class="text-gray-500 font-mono text-sm">#{op.id.replace('atrex_', '')}</span>
+      <div class="flex flex-wrap items-baseline gap-3 mb-2">
         <h1 class="page-title">{op.name}</h1>
+        {op.display_name && op.display_name !== op.name && (
+          <span class="text-gray-400 text-sm">{op.display_name}</span>
+        )}
       </div>
-      <div class="flex flex-wrap items-center gap-2 text-xs mt-3">
+      {op.description && <p class="text-gray-400 text-sm max-w-3xl mb-3">{op.description}</p>}
+      <div class="flex flex-wrap items-center gap-2 text-xs mt-2">
         <span class={`badge ${dtypeBadge(op.dtype)}`}>{op.dtype}</span>
-        <span class="text-gray-600 font-mono">{op.framework}</span>
+        {op.operator_family && (
+          <>
+            <span class="text-gray-700">&middot;</span>
+            <span class="text-gray-400 font-mono">{op.operator_family}</span>
+          </>
+        )}
         <span class="text-gray-700">&middot;</span>
-        <span class="text-gray-600 font-mono">{op.phase === 'prefill/decode' ? 'both' : (op.phase || '')}</span>
-        <span class="text-gray-700">&middot;</span>
-        <span class="text-gray-600 font-mono">{op.module}</span>
-        <span class="text-gray-700">&middot;</span>
-        <span class="text-gray-500">importance <span class="text-white font-mono">{importanceStr}</span></span>
+        <span class="text-gray-400">
+          Reused in <span class="text-white font-mono">{appearances.length}</span> collection{appearances.length === 1 ? '' : 's'}
+        </span>
       </div>
     </div>
 
-    <!-- Reference Implementation -->
+    <!-- Shared Reference Implementation -->
     {op.reference_code && (
       <div class="mb-12">
         <div class="flex items-baseline justify-between mb-3">
-          <h2 class="section-heading !mt-0 !mb-0">Reference Implementation</h2>
-          <span class="text-gray-600 text-xs font-mono">reference.py</span>
+          <h2 class="section-heading !mt-0 !mb-0">Shared Reference Implementation</h2>
+          <span class="text-gray-600 text-xs font-mono">data/operators/{op.name}/reference.py</span>
         </div>
         <div class="shiki-wrapper" set:html={refHtml} />
       </div>
     )}
 
-    <!-- Shapes -->
-    <div class="flex items-baseline justify-between">
-      <h2 class="section-heading">Shapes</h2>
-      <div class="flex items-center gap-2">
-        <span class="text-xs text-gray-500">T<sub>SOL</sub> hardware:</span>
-        <select id="shape-hw-select" class="bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-300 focus:border-brand-600 focus:outline-none">
-          {hwList.map((hw: string, i: number) => (
-            <option value={String(i)} selected={hw === defaultHw}>{hwShort[hw] || hw}</option>
-          ))}
-        </select>
-      </div>
-    </div>
-    <div class="card overflow-hidden p-0 mb-12">
-      <div class="overflow-x-auto">
-        <table class="w-full text-xs font-mono" id="shape-table">
-          <thead>
-            <tr class="border-b border-gray-800 bg-gray-900/50">
-              <th class="text-left py-2.5 px-3 text-gray-400 font-medium">#</th>
-              {kwargKeys.map((k) => (
-                <th class="text-right py-2.5 px-3 text-gray-400 font-medium whitespace-nowrap">{k}</th>
+    <!-- Collection Appearance Switcher -->
+    {renderedAppearances.length > 0 && (
+      <div>
+        <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
+          <h2 class="section-heading !mt-0 !mb-0">Collection Workloads</h2>
+          <div class="flex items-center gap-2">
+            <span class="text-xs text-gray-500">T<sub>SOL</sub> hardware:</span>
+            <select id="shape-hw-select" class="bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-300 focus:border-brand-600 focus:outline-none">
+              {hwList.map((hw: string, i: number) => (
+                <option value={String(i)} selected={hw === defaultHw}>{hwShort[hw] || hw}</option>
               ))}
-              <th class="text-right py-2.5 px-3 text-gray-400 font-medium whitespace-nowrap" id="sol-col-header"
-                  set:html={`T<sub>SOL</sub>(${hwShort[defaultHw] || defaultHw})`} />
-              <th class="text-right py-2.5 px-3 text-gray-400 font-medium whitespace-nowrap" set:html={"T<sub>Prod</sub>"} />
-              <th class="text-right py-2.5 px-3 text-gray-400 font-medium whitespace-nowrap">S</th>
-            </tr>
-          </thead>
-          <tbody>
-            {shapeIds.map((sid) => {
-              const prodUs = getProdUs(sid);
-              const solUs = details[sid]?.SOL_time_ms?.[defaultHw];
-              return (
-              <tr class="border-b border-gray-800/30 hover:bg-gray-800/20 transition-colors"
-                  data-sols={JSON.stringify(hwList.map((hw: string) => details[sid]?.SOL_time_ms?.[hw] ?? null))}>
-                <td class="py-2 px-3 text-gray-500">{sid}</td>
-                {kwargKeys.map((k) => (
-                  <td class="py-2 px-3 text-right text-gray-300 whitespace-nowrap">{fmtVal(details[sid]?.input_kwargs?.[k])}</td>
-                ))}
-                <td class="py-2 px-3 text-right text-gray-300 whitespace-nowrap sol-cell">{fmtTime(solUs)}</td>
-                <td class={`py-2 px-3 text-right whitespace-nowrap ${prodUs != null ? 'text-brand-300' : 'text-gray-600'}`}>{fmtTime(prodUs)}</td>
-                <td class={`py-2 px-3 text-right whitespace-nowrap ${sClass(solUs, prodUs)}`}>{fmtS(solUs, prodUs)}</td>
-              </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
-    </div>
-
-    <!-- Input Generation -->
-    {op.input_code && (
-      <div class="mb-12">
-        <div class="flex items-baseline justify-between mb-3">
-          <h2 class="section-heading !mt-0 !mb-0">Input Generation</h2>
-          <span class="text-gray-600 text-xs font-mono">input.py</span>
+            </select>
+          </div>
         </div>
-        <div class="shiki-wrapper" set:html={inputHtml} />
+
+        <div class="flex flex-wrap gap-2 mb-6">
+          {renderedAppearances.map((app, idx) => (
+            <button
+              type="button"
+              class={`col-tab-btn px-3.5 py-2 rounded-lg text-xs font-mono border transition-colors ${idx === 0 ? 'bg-brand-900/40 border-brand-700 text-white' : 'bg-gray-900/60 border-gray-800 text-gray-400 hover:text-white'}`}
+              data-col-idx={String(idx)}>
+              {app.collection_id} ({app.stage}, {(app.weight * 100).toFixed(0)}%)
+            </button>
+          ))}
+        </div>
+
+        {renderedAppearances.map((app, idx) => (
+          <div class={`col-panel ${idx === 0 ? '' : 'hidden'}`} data-col-panel={String(idx)}>
+            <!-- Collection summary bar -->
+            <div class="card mb-6 grid sm:grid-cols-4 gap-3 text-xs">
+              <div>
+                <div class="text-gray-500">Collection</div>
+                {app.collection_id && validCollectionIds.has(app.collection_id) ? (
+                  <a href={`${base}/collection/${app.collection_id}`} class="text-brand-300 hover:underline font-mono">
+                    {app.collection_id}
+                  </a>
+                ) : (
+                  <span class="text-gray-300 font-mono">{app.collection_name || app.collection_id || '—'}</span>
+                )}
+              </div>
+              <div>
+                <div class="text-gray-500">Stage &amp; Weight</div>
+                <div class="text-white font-mono">{app.stage} &middot; {(app.weight * 100).toFixed(1)}%</div>
+              </div>
+              <div>
+                <div class="text-gray-500">Hardware Profile</div>
+                <div class="text-white font-mono">{app.hardware_profile_id || '—'}</div>
+              </div>
+              <div>
+                <div class="text-gray-500">Engine Entrypoint</div>
+                <div class="text-gray-300 font-mono truncate" title={app.entrypoint || app.framework}>
+                  {app.entrypoint || app.framework || '—'}
+                </div>
+              </div>
+            </div>
+
+            <!-- Agent-Visible Shape Range -->
+            {app.shapeRangeHtml && (
+              <div class="mb-8">
+                <div class="flex items-baseline justify-between mb-3">
+                  <h3 class="subsection-heading !mb-0">Agent-Visible Shape Domain</h3>
+                  <span class="text-green-400 text-xs font-mono">shape_range.json (visible to agent)</span>
+                </div>
+                <div class="shiki-wrapper" set:html={app.shapeRangeHtml} />
+              </div>
+            )}
+
+            <!-- Hidden Evaluation Shape Cases -->
+            <div class="mb-8">
+              <div class="flex items-baseline justify-between mb-3">
+                <h3 class="subsection-heading !mb-0">Evaluation Shape Cases</h3>
+                <span class="text-amber-400 text-xs font-mono">shape_cases.json (hidden during generation)</span>
+              </div>
+              <div class="card overflow-hidden p-0">
+                <div class="overflow-x-auto">
+                  <table class="w-full text-xs font-mono shape-table">
+                    <thead>
+                      <tr class="border-b border-gray-800 bg-gray-900/50">
+                        <th class="text-left py-2.5 px-3 text-gray-400 font-medium">#</th>
+                        {app.kwargKeys.map((k: string) => (
+                          <th class="text-right py-2.5 px-3 text-gray-400 font-medium whitespace-nowrap">{k}</th>
+                        ))}
+                        <th class="text-right py-2.5 px-3 text-gray-400 font-medium whitespace-nowrap sol-col-header">
+                          T<sub>SOL</sub>(<span class="sol-hw-label">{hwShort[defaultHw] || defaultHw}</span>)
+                        </th>
+                        <th class="text-right py-2.5 px-3 text-gray-400 font-medium whitespace-nowrap">
+                          T<sub>Prod</sub>
+                        </th>
+                        <th class="text-right py-2.5 px-3 text-gray-400 font-medium whitespace-nowrap">S</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {app.shapeIds.map((sid: string) => {
+                        const row = app.details[sid];
+                        const prodMap = row?.prod_us || {};
+                        const prodUs = prodMap[defaultHw] ?? null;
+                        const solUs = row?.SOL_time_ms?.[defaultHw] ?? null;
+                        return (
+                          <tr class="border-b border-gray-800/30 hover:bg-gray-800/20 transition-colors"
+                              data-sols={JSON.stringify(hwList.map((hw: string) => row?.SOL_time_ms?.[hw] ?? null))}
+                              data-prods={JSON.stringify(hwList.map((hw: string) => prodMap[hw] ?? null))}>
+                            <td class="py-2 px-3 text-gray-500">{sid}</td>
+                            {app.kwargKeys.map((k: string) => (
+                              <td class="py-2 px-3 text-right text-gray-300 whitespace-nowrap">{fmtVal(row?.input_kwargs?.[k])}</td>
+                            ))}
+                            <td class="py-2 px-3 text-right text-gray-300 whitespace-nowrap sol-cell">{fmtTime(solUs)}</td>
+                            <td class={`py-2 px-3 text-right whitespace-nowrap prod-cell ${prodUs != null ? 'text-brand-300' : 'text-gray-600'}`}>{fmtTime(prodUs as number | null)}</td>
+                            <td class="py-2 px-3 text-right whitespace-nowrap text-gray-300 s-cell">{fmtS(solUs, prodUs as number | null)}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+
+            <!-- Input Generation -->
+            {app.inputHtml && (
+              <div class="mb-8">
+                <div class="flex items-baseline justify-between mb-3">
+                  <h3 class="subsection-heading !mb-0">Input Generation</h3>
+                  <span class="text-gray-500 text-xs font-mono">
+                    input.py
+                  </span>
+                </div>
+                <div class="shiki-wrapper" set:html={app.inputHtml} />
+              </div>
+            )}
+          </div>
+        ))}
       </div>
     )}
-
   </div>
 </Layout>
 
@@ -233,25 +307,78 @@ const importanceStr = (op.importance * 100).toFixed(1) + '%';
   }
 </style>
 
-<script define:vars={{ hwLabels }}>
-  const select = document.getElementById('shape-hw-select');
-  const header = document.getElementById('sol-col-header');
-  const rows = document.querySelectorAll('#shape-table tbody tr');
-
-  function fmtUs(us) {
-    if (us == null) return '—';
-    return us >= 1000 ? (us / 1000).toFixed(2) + ' ms' : us.toFixed(2) + ' us';
+<script>
+  function safeJsonParse<T>(raw: string | undefined, fallback: T): T {
+    if (!raw) return fallback;
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return fallback;
+    }
   }
 
+  const colButtons = document.querySelectorAll('.col-tab-btn');
+  const colPanels = document.querySelectorAll('.col-panel');
+
+  colButtons.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = btn.getAttribute('data-col-idx');
+      colButtons.forEach((b) => {
+        const active = b.getAttribute('data-col-idx') === idx;
+        b.classList.toggle('bg-brand-900/40', active);
+        b.classList.toggle('border-brand-700', active);
+        b.classList.toggle('text-white', active);
+        b.classList.toggle('bg-gray-900/60', !active);
+        b.classList.toggle('border-gray-800', !active);
+        b.classList.toggle('text-gray-400', !active);
+      });
+      colPanels.forEach((panel) => {
+        panel.classList.toggle('hidden', panel.getAttribute('data-col-panel') !== idx);
+      });
+    });
+  });
+
+  const select = document.getElementById('shape-hw-select') as HTMLSelectElement | null;
+  function fmtUs(us: number | null | undefined): string {
+    if (us == null || typeof us !== 'number' || !Number.isFinite(us)) return '—';
+    return us >= 1000 ? (us / 1000).toFixed(2) + ' ms' : us.toFixed(2) + ' us';
+  }
+  function fmtRatio(sol: number | null | undefined, prod: number | null | undefined): string {
+    if (
+      sol == null ||
+      prod == null ||
+      typeof sol !== 'number' ||
+      typeof prod !== 'number' ||
+      prod <= 0
+    ) {
+      return '—';
+    }
+    return ((sol / prod) * 100).toFixed(1) + '%';
+  }
   if (select) {
     select.addEventListener('change', () => {
-      const idx = parseInt(select.value);
-      const label = hwLabels[idx];
-      header.innerHTML = `T<sub>SOL</sub>(${label})`;
-      rows.forEach(row => {
-        const sols = JSON.parse(row.dataset.sols || '[]');
-        const cell = row.querySelector('.sol-cell');
-        if (cell) cell.textContent = fmtUs(sols[idx]);
+      const idx = Number.parseInt(select.value, 10);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= select.options.length) return;
+      const label = select.options[idx]?.textContent?.trim() ?? '';
+      document.querySelectorAll('.sol-hw-label').forEach((el) => {
+        el.textContent = label;
+      });
+      document.querySelectorAll('.shape-table tbody tr').forEach((row) => {
+        const tr = row as HTMLElement;
+        const sols = safeJsonParse<(number | null)[]>(tr.dataset.sols, []);
+        const prods = safeJsonParse<(number | null)[]>(tr.dataset.prods, []);
+        const solVal = sols[idx] ?? null;
+        const prodVal = prods[idx] ?? null;
+        const solCell = tr.querySelector('.sol-cell');
+        if (solCell) solCell.textContent = fmtUs(solVal);
+        const prodCell = tr.querySelector('.prod-cell');
+        if (prodCell) {
+          prodCell.textContent = fmtUs(prodVal);
+          prodCell.classList.toggle('text-brand-300', prodVal != null);
+          prodCell.classList.toggle('text-gray-600', prodVal == null);
+        }
+        const sCell = tr.querySelector('.s-cell');
+        if (sCell) sCell.textContent = fmtRatio(solVal, prodVal);
       });
     });
   }

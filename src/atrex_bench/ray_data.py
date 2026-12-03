@@ -95,20 +95,87 @@ def _check_ray_version(ray):
         raise ValueError("ray_data requires ray[data]>=2.54,<2.57 on driver and workers")
 
 
+def _safe_bundle_relative_path(root: Path, rel_path: str) -> Path:
+    """Resolve *rel_path* strictly inside *root*, rejecting traversal/absolute paths."""
+    if not isinstance(rel_path, str) or not rel_path or "\x00" in rel_path:
+        raise ValueError(f"Invalid snapshot relative path: {rel_path!r}")
+    candidate = Path(rel_path)
+    if candidate.is_absolute() or ".." in candidate.parts:
+        raise ValueError(f"Unsafe snapshot path outside worker root: {rel_path!r}")
+    root_resolved = root.resolve()
+    target = (root_resolved / candidate).resolve()
+    if not target.is_relative_to(root_resolved):
+        raise ValueError(f"Snapshot path escapes worker root: {rel_path!r}")
+    return target
+
+
 def _snapshot_sources(config):
     """Snapshot declared sources and the evaluator; do not ship native site-packages."""
+    from atrex_bench.dataset.resolver import resolve_reference_bundle
+
     files, paths, python_dirs = {}, {}, []
 
-    def add(source, destination):
+    def add(source: Path, destination: str, *, expected_root: Path | None = None):
+        if expected_root is not None:
+            if source.is_symlink():
+                raise ValueError(f"Refusing to snapshot symlink: {source}")
+            if not source.resolve().is_relative_to(expected_root.resolve()):
+                raise ValueError(f"Snapshot source escapes {expected_root}: {source}")
         files[destination] = source.read_bytes()
 
-    reference = Path(config["reference_dir"]).resolve()
-    reference_dest = f"reference/{reference.name}"
-    paths["reference_dir"] = reference_dest
-    python_dirs.append(reference_dest)
-    for source in reference.rglob("*"):
-        if source.is_file() and "__pycache__" not in source.parts:
-            add(source, f"{reference_dest}/{source.relative_to(reference).as_posix()}")
+    ref_bundle = resolve_reference_bundle(
+        reference_dir=Path(config["reference_dir"]) if config.get("reference_dir") else None,
+        data_dir=Path(config["data_dir"]) if config.get("data_dir") else None,
+        collection=config.get("collection"),
+        operator=config.get("operator"),
+        require_files=True,
+    )
+    if ref_bundle.is_v2:
+        if ref_bundle.collection_id is None or ref_bundle.data_root is None:
+            raise ValueError("Resolved V2 bundle missing collection_id or data_root")
+        shared_op_dir = ref_bundle.data_root / "operators" / ref_bundle.operator_id
+        shared_dest = f"reference/operators/{ref_bundle.operator_id}"
+        appearance_dest = (
+            f"reference/collections/{ref_bundle.collection_id}"
+            f"/operators/{ref_bundle.operator_id}"
+        )
+        paths["reference_dir"] = appearance_dest
+        python_dirs.extend([appearance_dest, shared_dest])
+        shared_ref = shared_op_dir / "reference.py"
+        if shared_ref.is_symlink():
+            raise ValueError(f"Refusing to snapshot symlink: {shared_ref}")
+        if shared_ref.is_file():
+            add(shared_ref, f"{shared_dest}/reference.py", expected_root=ref_bundle.data_root)
+        if ref_bundle.collection_path is not None and ref_bundle.collection_path.is_file():
+            add(
+                ref_bundle.collection_path,
+                f"reference/collections/{ref_bundle.collection_id}/collection.json",
+                expected_root=ref_bundle.data_root,
+            )
+        v2_appearance_allowlist = (
+            "input.py",
+            "shape_cases.json",
+            "shape_range.json",
+            "metadata.json",
+            "roofline.json",
+        )
+        for name in v2_appearance_allowlist:
+            source = ref_bundle.reference_dir / name
+            if source.is_symlink():
+                raise ValueError(f"Refusing to snapshot symlink: {source}")
+            if source.is_file():
+                add(source, f"{appearance_dest}/{name}", expected_root=ref_bundle.data_root)
+    else:
+        reference = ref_bundle.reference_dir
+        reference_dest = f"reference/{reference.name}"
+        paths["reference_dir"] = reference_dest
+        python_dirs.append(reference_dest)
+        for source in reference.rglob("*"):
+            if source.is_file() and "__pycache__" not in source.parts:
+                add(
+                    source,
+                    f"{reference_dest}/{source.relative_to(reference).as_posix()}",
+                )
     for role in ("input", "baseline_input"):
         if config.get(role) is None:
             continue
@@ -272,26 +339,36 @@ class _ShardEvaluator:
         self.registry = registry
         restarted = ray.get(registry.register.remote(ray.get_runtime_context().current_actor))
         self.directory = tempfile.TemporaryDirectory(prefix="atrex-bench-ray-")
-        self.root = Path(self.directory.name)
+        self.root = Path(self.directory.name).resolve()
         self.read_fd, self.write_fd = os.pipe()
         self.janitor = _start_directory_janitor(self.root, self.read_fd)
         for name, data in bundle["files"].items():
             if hashlib.sha256(data).hexdigest() != bundle["sha256"][name]:
                 raise ValueError("Ray source snapshot hash mismatch")
-            target = self.root / name
+            target = _safe_bundle_relative_path(self.root, name)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
         python_paths = [
             str(self.root / "runtime"),
-            *[str(self.root / item) for item in bundle["python_dirs"]],
+            *[str(_safe_bundle_relative_path(self.root, item)) for item in bundle["python_dirs"]],
         ]
         sys.path[:0] = python_paths
         # Replace all PYTHONPATH entries, including image-provided ones: Ray
         # cannot distinguish them from inherited driver-local paths. Native
         # dependencies must be installed in the worker interpreter's site-packages.
         os.environ["PYTHONPATH"] = os.pathsep.join(python_paths)
-        self.config = {key: value for key, value in config.items() if key not in _DISTRIBUTION_KEYS}
-        self.config.update({key: str(self.root / value) for key, value in bundle["paths"].items()})
+        self.config = {
+            key: value
+            for key, value in config.items()
+            if key not in _DISTRIBUTION_KEYS
+            and key not in {"collection", "operator", "data_dir"}
+        }
+        self.config.update(
+            {
+                key: str(_safe_bundle_relative_path(self.root, value))
+                for key, value in bundle["paths"].items()
+            }
+        )
         self.config["distribution"] = "local"
         if restarted:
             # The lost process's lifetime pipe terminates its GPU subprocess group.
@@ -444,8 +521,17 @@ def evaluate_ray_data(config):
         _check_ray_version(ray)
     except ValueError as error:
         raise AtrexConfigError(str(error)) from error
+    from atrex_bench.dataset.resolver import resolve_reference_bundle
+
     try:
-        all_ids = sorted(json.loads((Path(config["reference_dir"]) / "shapes.json").read_text()))
+        ref_bundle = resolve_reference_bundle(
+            reference_dir=Path(config["reference_dir"]) if config.get("reference_dir") else None,
+            data_dir=Path(config["data_dir"]) if config.get("data_dir") else None,
+            collection=config.get("collection"),
+            operator=config.get("operator"),
+            require_files=True,
+        )
+        all_ids = sorted(json.loads(ref_bundle.shapes_path.read_text(encoding="utf-8")))
         all_ids = select_shape_ids(all_ids, all_ids)
         selected_ids = select_shape_ids(all_ids, config.get("shape_ids"))
     except (OSError, ValueError, TypeError) as error:

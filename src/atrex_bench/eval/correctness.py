@@ -13,6 +13,7 @@ from pathlib import Path
 
 import torch
 
+from atrex_bench.dataset.resolver import ResolvedReferenceBundle
 from atrex_bench.eval._runtime import (
     ShapeSpec,
     clone_model_inputs,
@@ -23,6 +24,7 @@ from atrex_bench.eval._runtime import (
     load_reference_inputs,
     load_shape_call_inputs,
     load_shape_spec,
+    resolve_runtime_bundle,
     seed_all_input_rngs,
     sync_device,
     write_input_artifact,  # noqa: F401 - backward-compatible module export
@@ -574,10 +576,19 @@ def _compare_value_trees(
     ]
 
 
-def _load_benchmark_contract(reference_path: Path) -> tuple[Path, dict[str, object]]:
-    """Load the evaluator-only benchmark contract next to a reference."""
+def _load_benchmark_contract(
+    reference_path: Path,
+    *,
+    bundle: ResolvedReferenceBundle | None = None,
+) -> tuple[Path, dict[str, object]]:
+    """Load the evaluator-only benchmark contract for a V2 or V1 reference."""
 
-    metadata_path = reference_path.parent / "metadata.json"
+    resolved_bundle = resolve_runtime_bundle(reference_path, bundle=bundle)
+    metadata_path = (
+        resolved_bundle.metadata_path
+        if resolved_bundle is not None
+        else reference_path.parent / "metadata.json"
+    )
     if not metadata_path.is_file():
         return metadata_path, {}
     payload = json.loads(metadata_path.read_text(encoding="utf-8"))
@@ -587,10 +598,14 @@ def _load_benchmark_contract(reference_path: Path) -> tuple[Path, dict[str, obje
     return metadata_path, contract
 
 
-def _load_output_tolerance_contract(reference_path: Path) -> dict[str, OutputTolerance]:
+def _load_output_tolerance_contract(
+    reference_path: Path,
+    *,
+    bundle: ResolvedReferenceBundle | None = None,
+) -> dict[str, OutputTolerance]:
     """Load optional per-output allclose tolerances from metadata."""
 
-    metadata_path, contract = _load_benchmark_contract(reference_path)
+    metadata_path, contract = _load_benchmark_contract(reference_path, bundle=bundle)
     raw_tolerances = contract.get("correctness_tolerances")
     if raw_tolerances is None:
         return {}
@@ -662,16 +677,24 @@ def _load_output_tolerance_contract(reference_path: Path) -> dict[str, OutputTol
     return tolerances
 
 
-def metadata_owns_correctness(reference_path: Path) -> bool:
+def metadata_owns_correctness(
+    reference_path: Path,
+    *,
+    bundle: ResolvedReferenceBundle | None = None,
+) -> bool:
     """Return whether metadata declares authoritative per-output tolerances."""
 
-    return bool(_load_output_tolerance_contract(reference_path))
+    return bool(_load_output_tolerance_contract(reference_path, bundle=bundle))
 
 
-def load_minimum_correctness_cases(reference_path: Path) -> int:
+def load_minimum_correctness_cases(
+    reference_path: Path,
+    *,
+    bundle: ResolvedReferenceBundle | None = None,
+) -> int:
     """Return the optional metadata-owned minimum random coverage per shape."""
 
-    metadata_path, contract = _load_benchmark_contract(reference_path)
+    metadata_path, contract = _load_benchmark_contract(reference_path, bundle=bundle)
     raw_value = contract.get("correctness_min_cases", 1)
     if isinstance(raw_value, bool) or not isinstance(raw_value, int) or raw_value < 1:
         raise ValueError(
@@ -739,19 +762,20 @@ def check_correctness(
     candidate_timeout_s: int | float | None = _DEFAULT_CANDIDATE_TIMEOUT_S,
     max_rel_l2: float | None = None,
     untrusted_mode: bool = False,
+    bundle: ResolvedReferenceBundle | None = None,
 ) -> CorrectnessShapeResult:
     """Compare candidate outputs against the eager reference baseline for one shape.
 
-    ``shape_id`` selects the entry from ``shapes.json`` next to ``reference_path``.
-    Synthetic inline references without a sibling shapes.json fall back to the
-    legacy ``get_inputs()`` / ``get_init_inputs()`` path; ``shape_id`` is then
-    informational only.
+    ``shape_id`` selects the entry from ``shape_cases.json`` (V2) or
+    ``shapes.json`` (V1). Synthetic inline references without a shape file fall
+    back to the legacy ``get_inputs()`` / ``get_init_inputs()`` path.
     """
     if num_correctness_cases < 1:
         return CorrectnessShapeResult(
             status="failed",
             reason="num_correctness_cases must be at least 1",
         )
+    resolved_bundle = resolve_runtime_bundle(reference_path, bundle=bundle)
     try:
         atol = _validated_global_tolerance("atol", atol)
         rtol = _validated_global_tolerance("rtol", rtol)
@@ -759,7 +783,7 @@ def check_correctness(
         # runner_config. Keep the same guard here for direct library callers.
         effective_num_correctness_cases = max(
             num_correctness_cases,
-            load_minimum_correctness_cases(reference_path),
+            load_minimum_correctness_cases(reference_path, bundle=resolved_bundle),
         )
         effective_max_rel_l2 = configured_max_rel_l2(max_rel_l2)
     except (OSError, TypeError, ValueError) as error:
@@ -774,13 +798,24 @@ def check_correctness(
             module_prefix="atrex_correctness",
             shape_id=shape_id,
             candidate_timeout_s=candidate_timeout_s,
+            bundle=resolved_bundle,
+        )
+        shapes_path = (
+            resolved_bundle.shapes_path
+            if resolved_bundle is not None
+            else reference_path.parent / "shapes.json"
+        )
+        metadata_path = (
+            resolved_bundle.metadata_path
+            if resolved_bundle is not None
+            else reference_path.parent / "metadata.json"
         )
         shape: ShapeSpec | None
-        if (reference_path.parent / "shapes.json").is_file():
-            shape = load_shape_spec(reference_path, shape_id)
+        if shapes_path.is_file():
+            shape = load_shape_spec(reference_path, shape_id, bundle=resolved_bundle)
         else:
             shape = None
-        _, contract = _load_benchmark_contract(reference_path)
+        _, contract = _load_benchmark_contract(reference_path, bundle=resolved_bundle)
         mutations = contract.get("mutates_inputs", [])
         scratch_inputs = contract.get("scratch_inputs", [])
         strict_types = "mutates_inputs" in contract
@@ -794,7 +829,9 @@ def check_correctness(
             raise ValueError(
                 "benchmark_contract mutates_inputs and scratch_inputs must not overlap"
             )
-        output_tolerances = _load_output_tolerance_contract(reference_path)
+        output_tolerances = _load_output_tolerance_contract(
+            reference_path, bundle=resolved_bundle
+        )
         if output_tolerances:
             # Per-output metadata is authoritative and must not be replaced by
             # a legacy process-wide relative-L2 threshold.
@@ -854,7 +891,12 @@ def check_correctness(
         seed = deterministic_input_seed("correctness", shape_id, case_index)
         seed_all_input_rngs(seed)
         if shape is not None:
-            inputs = load_shape_call_inputs(loaded_models.input_module, shape, resolved_device)
+            inputs = load_shape_call_inputs(
+                loaded_models.input_module,
+                shape,
+                resolved_device,
+                metadata_path=metadata_path,
+            )
         else:
             inputs = load_reference_inputs(loaded_models.input_module, resolved_device)
         artifact = {"seed": seed, "format": "manual_seed"}

@@ -1,0 +1,155 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/alibaba/atrex-bench/schemas/collection.schema.json",
+  "title": "Atrex-Bench Collection Manifest (V2)",
+  "description": "Public manifest describing a concrete workload collection under data/collections/<collection_id>/collection.json.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "stage",
+    "coverage",
+    "traffic",
+    "deployment",
+    "source"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "atrex.collection.v2"
+    },
+    "stage": {
+      "type": "string",
+      "enum": ["prefill", "decode", "hybrid"]
+    },
+    "coverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scope", "excluded_families"],
+      "properties": {
+        "scope": {
+          "type": "string",
+          "minLength": 1
+        },
+        "excluded_families": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "traffic": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "request_concurrency"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "minLength": 1
+        },
+        "request_concurrency": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "request_input_tokens": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "request_output_tokens": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "cache_state": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "deployment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "hardware_profile_id",
+        "accelerator_count",
+        "serving_mode",
+        "parallelism",
+        "model",
+        "runtime",
+        "engine"
+      ],
+      "properties": {
+        "hardware_profile_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "accelerator_count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "serving_mode": {
+          "type": "string",
+          "minLength": 1
+        },
+        "parallelism": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tp", "dp", "ep"],
+          "properties": {
+            "tp": { "type": "integer", "minimum": 1 },
+            "dp": { "type": "integer", "minimum": 1 },
+            "ep": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "model": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "revision", "runtime_dtype", "weight_quantization"],
+          "properties": {
+            "id": { "type": "string", "minLength": 1 },
+            "revision": { "type": "string", "minLength": 1 },
+            "runtime_dtype": { "type": "string", "minLength": 1 },
+            "weight_quantization": { "type": "string", "minLength": 1 }
+          }
+        },
+        "runtime": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["framework", "version"],
+          "properties": {
+            "framework": { "type": "string", "minLength": 1 },
+            "version": { "type": "string", "minLength": 1 },
+            "commit": { "type": "string", "minLength": 1 }
+          }
+        },
+        "engine": {
+          "type": "object"
+        }
+      }
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "minLength": 1
+        },
+        "manifest_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "shape_observation": {
+          "type": "object"
+        },
+        "deployment_snapshot": {
+          "type": "object"
+        }
+      }
+    },
+    "quality": {
+      "type": "object"
+    }
+  }
+}

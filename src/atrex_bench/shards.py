@@ -61,14 +61,19 @@ def build_shape_selection(
 ) -> dict[str, object]:
     """Attach immutable inputs and the existing per-shape seed policy."""
     from atrex_bench import __version__
+    from atrex_bench.dataset.resolver import resolve_reference_bundle
     from atrex_bench.eval._runtime import deterministic_input_seed
 
-    shapes_path = reference_dir / "shapes.json"
-    all_ids = sorted(json.loads(shapes_path.read_text())) if shapes_path.is_file() else []
-    source_paths = {
-        filename: reference_dir / filename
-        for filename in ("reference.py", "input.py", "shapes.json", "metadata.json")
-    }
+    bundle = resolve_reference_bundle(reference_dir=reference_dir, require_files=False)
+    shapes_path = bundle.shapes_path
+    all_ids = (
+        sorted(json.loads(shapes_path.read_text(encoding="utf-8")))
+        if shapes_path.is_file()
+        else []
+    )
+    source_paths = dict(bundle.required_eval_files())
+    if bundle.is_v2 and bundle.collection_path is not None:
+        source_paths["collection.json"] = bundle.collection_path
     if candidate_path is not None:
         source_paths["candidate.py"] = candidate_path
     if baseline_path is not None:
@@ -79,8 +84,8 @@ def build_shape_selection(
         if path.is_file()
     }
     correctness_cases = int(runner_config.get("num_correctness_cases", 0))
-    if correctness_cases and (reference_dir / "metadata.json").is_file():
-        metadata = json.loads((reference_dir / "metadata.json").read_text())
+    if correctness_cases and bundle.metadata_path.is_file():
+        metadata = json.loads(bundle.metadata_path.read_text(encoding="utf-8"))
         minimum = metadata.get("benchmark_contract", {}).get("correctness_min_cases", 1)
         if isinstance(minimum, int):
             correctness_cases = max(correctness_cases, minimum)
@@ -284,9 +289,20 @@ def merge_evaluation_shards(
                 if not isinstance(selection.get(key), str) or not selection[key]:
                     raise ValueError(f"Missing immutable shard provenance: {key}")
             hashes = selection.get("source_hashes")
-            if not isinstance(hashes, Mapping) or any(
-                not isinstance(hashes.get(key), str) or not hashes[key]
-                for key in ("reference.py", "input.py", "shapes.json")
+            has_shapes_hash = isinstance(hashes, Mapping) and (
+                (isinstance(hashes.get("shapes.json"), str) and bool(hashes["shapes.json"]))
+                or (
+                    isinstance(hashes.get("shape_cases.json"), str)
+                    and bool(hashes["shape_cases.json"])
+                )
+            )
+            if (
+                not isinstance(hashes, Mapping)
+                or not has_shapes_hash
+                or any(
+                    not isinstance(hashes.get(key), str) or not hashes[key]
+                    for key in ("reference.py", "input.py")
+                )
             ):
                 raise ValueError("Missing immutable shard provenance: source_hashes")
             actual = _compatibility(result)

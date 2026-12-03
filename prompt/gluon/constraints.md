@@ -35,9 +35,9 @@ Correctness requirements:
 
 Evaluation contract:
 - The generated file will be imported directly by the evaluator.
-- The evaluator reads init kwargs and input kwargs from `shapes.json` (one entry per shape, keyed by id) sitting next to `reference.py`. Each entry has `init_kwargs` (passed to `Model(**init_kwargs)`) and `input_kwargs` (passed to `_make_inputs(**input_kwargs)` defined in `input.py`).
+- The evaluator reads concrete `init_kwargs` and `input_kwargs` from its hidden evaluation shape suite, where every case satisfies the domain and `cross_field_invariants` declared in `shape_range.json`. Each entry provides `init_kwargs` (passed to `Model(**init_kwargs)`) and `input_kwargs` (passed to `_make_inputs(**input_kwargs)` defined in `input.py`).
 - `_make_inputs(**input_kwargs)` returns `dict[str, Tensor]`. The evaluator then calls `Model(**init_kwargs)(**call_inputs)`, so `Model.forward`'s parameter names must match the keys returned by `_make_inputs`.
-- The generated candidate file only needs to provide `class Model`; do not redefine `_make_inputs` or read `shapes.json`.
+- The generated candidate file only needs to provide `class Model`; do not redefine `_make_inputs` or read `shape_range.json` at runtime. Your implementation must generalize across the entire input domain declared in `shape_range.json`.
 - Outputs: if the reference returns a single tensor, your candidate also returns a single tensor with the same dtype/shape; if the reference returns multiple tensors as a `dict[str, Tensor]`, your candidate must return a dict with the same keys.
 
 Forbidden content:

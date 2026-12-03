@@ -580,7 +580,7 @@ def test_generate_kernel_writes_bundle_and_trace(monkeypatch, tmp_path):
     assert bundle["prompt"]["template_path"] == "triton/generate_kernel.md"
     assert bundle["prompt"]["reference_path"] == "fused_moe/reference.py"
     assert bundle["prompt"]["stage_paths"] == []
-    assert bundle["prompt"]["text"] == str(reference_path)
+    assert bundle["prompt"]["text"] == "input/reference.py"
     assert bundle["trace"]["format"] == "claude-stream-json"
     assert bundle["trace"]["path"] == "generated_kernel.trace.log"
     assert bundle["trace"]["sha256"] == _sha256_hex(trace_payload)
@@ -673,7 +673,7 @@ def test_generate_kernel_stages_whitelist_paths_for_cli(monkeypatch, tmp_path):
 
     assert result == output_path
     assert recorded == {
-        "prompt": str(reference_path),
+        "prompt": "input/reference.py",
         "workspace_entries": ["input", "prompt", "staged"],
         "staged_helper_text": "print('helper')\n",
         "staged_fixture_text": "fixture\n",

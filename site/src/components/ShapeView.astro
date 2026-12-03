@@ -1,14 +1,16 @@
 ---
 import operatorData from '../data/operators.json';
 import { siteConfig } from '../config';
-const { operators, hardware, hardware_specs } = operatorData;
-const hwSpecs = hardware_specs as Record<string, Record<string, any>>;
 
+const { appearances = [], collections = [], hardware = [], hardware_specs = {} } = operatorData as any;
+const hwList = hardware as string[];
+const hwSpecs = hardware_specs as Record<string, Record<string, any>>;
 const hwShort = siteConfig.hwShort;
-const prodHardware = siteConfig.prodHardware;
+const prodHardware = siteConfig.prodHardware.filter((hw) => hwList.includes(hw));
+const activeHw = prodHardware.length > 0 ? prodHardware : hwList;
+const defaultHw = activeHw[0] || '';
 
 type PerHw = Record<string, number | null>;
-
 type ShapeEntry = {
   id: string;
   description: string;
@@ -16,12 +18,12 @@ type ShapeEntry = {
   prod: PerHw;
   s: PerHw;
 };
-
-type OpRow = {
-  id: string;
-  name: string;
+type AppRow = {
+  key: string;
+  collectionId: string;
+  operatorId: string;
   dtype: string;
-  phase: string;
+  stage: string;
   shapeCount: number;
   medianSol: PerHw;
   medianProd: PerHw;
@@ -29,26 +31,41 @@ type OpRow = {
   shapes: ShapeEntry[];
 };
 
-const rows: OpRow[] = [];
-
 const median = (arr: number[]) => {
   if (arr.length === 0) return null;
   const sorted = [...arr].sort((a, b) => a - b);
   return sorted[Math.floor(sorted.length / 2)];
 };
 
-for (const op of operators as any[]) {
-  const rs = op.roofline_shapes || {};
-  const ps = op.production_shapes || {};
-  const shapeIds = Object.keys(rs).sort((a, b) => parseInt(a) - parseInt(b));
+const compareShapeIds = (a: string, b: string) => {
+  const aN = /^\d+$/.test(a);
+  const bN = /^\d+$/.test(b);
+  if (aN && bN) return Number(a) - Number(b);
+  if (aN) return -1;
+  if (bN) return 1;
+  return a.localeCompare(b);
+};
+
+const dtypeBadge = (dtype: string) => {
+  if (dtype === 'bf16') return 'badge-bf16';
+  if (dtype === 'fp16') return 'badge-fp16';
+  if (dtype?.startsWith('fp8')) return 'badge-fp8';
+  if (dtype === 'fp32') return 'badge-fp32';
+  return 'badge-int32';
+};
+
+const rows: AppRow[] = [];
+for (const app of appearances as any[]) {
+  const rs = app.roofline_shapes || {};
+  const ps = app.production_shapes || {};
+  const shapeIds = Object.keys(rs).sort(compareShapeIds);
   if (shapeIds.length === 0) continue;
 
   const shapes: ShapeEntry[] = [];
   const solsByHw: Record<string, number[]> = {};
   const sByHw: Record<string, number[]> = {};
   const prodsByHw: Record<string, number[]> = {};
-
-  for (const hw of hardware as string[]) {
+  for (const hw of hwList) {
     solsByHw[hw] = [];
     sByHw[hw] = [];
     prodsByHw[hw] = [];
@@ -56,11 +73,10 @@ for (const op of operators as any[]) {
 
   for (const sid of shapeIds) {
     const r = rs[sid];
-
     const sol: PerHw = {};
     const prod: PerHw = {};
     const s: PerHw = {};
-    for (const hw of hardware as string[]) {
+    for (const hw of hwList) {
       const v = r.SOL_time_ms?.[hw] ?? null;
       sol[hw] = v;
       if (v != null) solsByHw[hw].push(v);
@@ -73,49 +89,48 @@ for (const op of operators as any[]) {
       s[hw] = ratio;
       if (ratio != null) sByHw[hw].push(ratio);
     }
-
     shapes.push({ id: sid, description: r.description || `shape ${sid}`, sol, prod, s });
   }
 
   const medianSol: PerHw = {};
   const medianProd: PerHw = {};
   const medianS: PerHw = {};
-  for (const hw of hardware as string[]) {
+  for (const hw of hwList) {
     medianSol[hw] = median(solsByHw[hw]);
     medianProd[hw] = median(prodsByHw[hw]);
     medianS[hw] = median(sByHw[hw]);
   }
 
   rows.push({
-    id: op.id, name: op.name, dtype: op.dtype, phase: op.phase || '',
-    shapeCount: shapes.length, medianSol, medianProd, medianS, shapes,
+    key: app.appearance_id || `${app.collection_id}/${app.operator_id}`,
+    collectionId: app.collection_id,
+    operatorId: app.operator_id,
+    dtype: app.dtype || '',
+    stage: app.stage || '',
+    shapeCount: shapes.length,
+    medianSol,
+    medianProd,
+    medianS,
+    shapes,
   });
 }
-
-const defaultHw = prodHardware[0];
-rows.sort((a, b) => (a.medianS[defaultHw] ?? 0) - (b.medianS[defaultHw] ?? 0));
 
 function useMsUnit(sol_us: number | null): boolean {
   return sol_us != null && sol_us >= 1000;
 }
-
 function fmtAs(us: number | null, ms: boolean, hw?: string): string {
   if (us == null) return '—';
   if (hw) {
     const floor = hwSpecs[hw]?.launch_overhead_us;
-    if (floor != null && us <= floor + 0.01) {
-      return '< ' + floor.toFixed(1) + ' us';
-    }
+    if (floor != null && us <= floor + 0.01) return '< ' + floor.toFixed(1) + ' us';
   }
   return ms ? (us / 1000).toFixed(1) + ' ms' : us.toFixed(1) + ' us';
 }
-
 function fmtS(s: number | null): string {
   if (s == null) return '—';
   if (s > 1.0) return (s * 100).toFixed(1) + '% ⚠';
   return (s * 100).toFixed(1) + '%';
 }
-
 function sBadgeCls(s: number | null): string {
   if (s == null) return 'bg-gray-800 text-gray-500 border-gray-700';
   if (s > 1.0) return 'bg-white/20 text-white border-white/40';
@@ -123,7 +138,6 @@ function sBadgeCls(s: number | null): string {
   if (s >= 0.125) return 'bg-amber-900/40 text-amber-300 border-amber-800';
   return 'bg-red-900/40 text-red-300 border-red-800';
 }
-
 function sTextCls(s: number | null): string {
   if (s == null) return 'text-gray-600';
   if (s > 1.0) return 'text-white font-semibold';
@@ -131,7 +145,6 @@ function sTextCls(s: number | null): string {
   if (s >= 0.125) return 'text-amber-400';
   return 'text-red-400';
 }
-
 function barCls(s: number | null): string {
   if (s == null) return 'bg-gray-700';
   if (s > 1.0) return 'bg-white';
@@ -139,7 +152,6 @@ function barCls(s: number | null): string {
   if (s >= 0.125) return 'bg-amber-500';
   return 'bg-red-500';
 }
-
 function barW(s: number | null): number {
   if (s == null || s <= 0) return 0;
   return Math.min(s * 100, 100);
@@ -150,353 +162,274 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 
 <div class="page-section" data-hw-specs={JSON.stringify(hwSpecs)}>
   <div class="page-container">
-    <h2 class="section-heading !mt-0">SOL Ratio by Operator &times; Shape</h2>
-    <p class="text-gray-400 text-sm mb-2">
-      Click an operator to expand per-shape details. S = T<sub>SOL</sub> / T<sub>Prod</sub> — higher is better (100% = hardware limit).
+    <h2 class="section-heading !mt-0">SOL Ratio by Collection &times; Operator &times; Shape</h2>
+    <p class="text-gray-400 text-sm mb-4">
+      Click any row to expand hidden evaluation shape cases (<code class="text-gray-300">shape_cases.json</code>). S = T<sub>SOL</sub> / T<sub>Prod</sub> — higher is closer to hardware limit.
     </p>
 
-    <div class="flex items-center justify-end mb-3 gap-2">
-      <span class="text-xs text-gray-500">Hardware:</span>
-      <select id="sv-hw-select" class="bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-300 focus:border-brand-600 focus:outline-none">
-        {prodHardware.map((hw: string) => (
-          <option value={hw}>{hwShort[hw] || hw}</option>
-        ))}
-        {(hardware as string[]).filter((hw: string) => !prodHardware.includes(hw)).map((hw: string) => (
-          <option value="" disabled>{hwShort[hw] || hw} (coming)</option>
-        ))}
-      </select>
-    </div>
+    {rows.length === 0 ? (
+      <div class="card border-dashed border-gray-700 text-center py-10 px-6">
+        <p class="text-gray-400 text-sm">
+          No shape cases published yet. Shape-level roofline breakdowns will appear here once V2 collections are onboarded.
+        </p>
+      </div>
+    ) : (
+      <>
+        <div class="flex flex-wrap items-center justify-between mb-3 gap-3">
+          <div class="flex items-center gap-2">
+            <span class="text-xs text-gray-500">Collection:</span>
+            <select id="sv-collection-select" class="bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-300 focus:border-brand-600 focus:outline-none">
+              <option value="">All collections</option>
+              {(collections as any[]).map((c) => <option value={c.id}>{c.id}</option>)}
+            </select>
+          </div>
+          <div class="flex items-center gap-2">
+            <span class="text-xs text-gray-500">Hardware:</span>
+            <select id="sv-hw-select" class="bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-300 focus:border-brand-600 focus:outline-none">
+              {activeHw.map((hw: string) => (
+                <option value={hw}>{hwShort[hw] || hw}</option>
+              ))}
+            </select>
+          </div>
+        </div>
 
-    <div class="card overflow-hidden p-0">
-      <div class="overflow-x-auto">
-        <table class="w-full text-xs" id="shape-view-table">
-          <thead>
-            <tr class="border-b border-gray-800 bg-gray-900/50">
-              <th class="text-left py-2.5 px-3 text-gray-400 font-medium w-5"></th>
-              <th class="text-left py-2.5 px-3 text-gray-400 font-medium cursor-pointer hover:text-white select-none whitespace-nowrap" data-sv-sort="id">
-                ID <span class="sort-arrow text-gray-600 ml-1">&#x25B4;&#x25BE;</span>
-              </th>
-              <th class="text-left py-2.5 px-3 text-gray-400 font-medium cursor-pointer hover:text-white select-none" data-sv-sort="name">
-                Operator <span class="sort-arrow text-gray-600 ml-1">&#x25B4;&#x25BE;</span>
-              </th>
-              <th class="text-left py-2.5 px-3 text-gray-400 font-medium hidden sm:table-cell cursor-pointer hover:text-white select-none" data-sv-sort="dtype">
-                dtype <span class="sort-arrow text-gray-600 ml-1">&#x25B4;&#x25BE;</span>
-              </th>
-              <th class="text-left py-2.5 px-3 text-gray-400 font-medium hidden md:table-cell cursor-pointer hover:text-white select-none" data-sv-sort="phase">
-                Phase <span class="sort-arrow text-gray-600 ml-1">&#x25B4;&#x25BE;</span>
-              </th>
-              <th class="text-right py-2.5 px-3 text-gray-400 font-medium cursor-pointer hover:text-white select-none whitespace-nowrap" data-sv-sort="shapes">
-                Shapes <span class="sort-arrow text-gray-600 ml-1">&#x25B4;&#x25BE;</span>
-              </th>
-              <th class="text-right py-2.5 px-3 text-gray-400 font-medium hidden lg:table-cell cursor-pointer hover:text-white select-none whitespace-nowrap" data-sv-sort="sol">
-                T<sub>SOL</sub> (median) <span class="sort-arrow text-gray-600 ml-1">&#x25B4;&#x25BE;</span>
-              </th>
-              <th class="text-right py-2.5 px-3 text-gray-400 font-medium hidden lg:table-cell cursor-pointer hover:text-white select-none whitespace-nowrap" data-sv-sort="prod">
-                T<sub>Prod</sub> (median) <span class="sort-arrow text-gray-600 ml-1">&#x25B4;&#x25BE;</span>
-              </th>
-              <th class="text-right py-2.5 px-3 text-gray-400 font-medium cursor-pointer hover:text-white select-none whitespace-nowrap" data-sv-sort="s">
-                S (median) <span class="sort-arrow text-gray-600 ml-1">&#x25B4;&#x25BE;</span>
-              </th>
-              <th class="py-2.5 px-3 text-gray-400 font-medium hidden sm:table-cell w-24"></th>
-            </tr>
-          </thead>
-          <tbody id="shape-view-tbody">
-            {rows.map((op) => {
-              const opMs = useMsUnit(op.medianSol[defaultHw]);
-              return (
-              <>
-                <tr class="border-b border-gray-800/30 hover:bg-gray-800/30 transition-colors cursor-pointer sv-operator-row"
-                    data-op={op.name} data-op-id={op.id} data-op-dtype={op.dtype} data-op-phase={op.phase || ''}
-                    data-shapes={op.shapeCount}
-                    data-sol={op.medianSol[defaultHw] ?? 0}
-                    data-prod={op.medianProd[defaultHw] ?? 0}
-                    data-s={op.medianS[defaultHw] ?? 0}
-                    data-sol-raw-hw={JSON.stringify(Object.fromEntries((hardware as string[]).map(hw => [hw, op.medianSol[hw]])))}
-                    data-prod-hw={JSON.stringify(Object.fromEntries((hardware as string[]).map(hw => [hw, op.medianProd[hw]])))}
-                    data-s-hw={JSON.stringify(Object.fromEntries((hardware as string[]).map(hw => [hw, op.medianS[hw]])))}
-                    >
-                  <td class="py-2 px-3 text-gray-500 sv-chevron">&#x25B6;</td>
-                  <td class="py-2 px-3 text-gray-500 font-mono">{op.id.replace('atrex_', '')}</td>
-                  <td class="py-2 px-3">
-                    <a href={`${base}/operator/${op.id}`} class="hover:underline"><code class="text-white font-mono">{op.name}</code></a>
-                  </td>
-                  <td class="py-2 px-3 hidden sm:table-cell">
-                    <span class={`badge ${
-                      op.dtype === 'bf16' ? 'badge-bf16' :
-                      op.dtype === 'fp16' ? 'badge-fp16' :
-                      op.dtype.startsWith('fp8') ? 'badge-fp8' :
-                      op.dtype === 'fp32' ? 'badge-fp32' : 'badge-int32'
-                    }`}>{op.dtype}</span>
-                  </td>
-                  <td class="py-2 px-3 text-gray-400 hidden md:table-cell">{op.phase === 'prefill/decode' ? 'both' : (op.phase || '—')}</td>
-                  <td class="py-2 px-3 text-right text-gray-300">{op.shapeCount}</td>
-                  <td class="py-2 px-3 text-right font-mono text-gray-300 hidden lg:table-cell sv-sol-cell whitespace-nowrap">
-                    {fmtAs(op.medianSol[defaultHw], opMs, defaultHw)}
-                  </td>
-                  <td class="py-2 px-3 text-right font-mono text-gray-300 hidden lg:table-cell sv-prod-cell whitespace-nowrap">
-                    {fmtAs(op.medianProd[defaultHw], opMs)}
-                  </td>
-                  <td class="py-2 px-3 text-right sv-s-badge-cell whitespace-nowrap">
-                    <span class={`badge text-xs ${sBadgeCls(op.medianS[defaultHw])}`}>
-                      {fmtS(op.medianS[defaultHw])}
-                    </span>
-                  </td>
-                  <td class="py-2 px-3 hidden sm:table-cell sv-bar-cell">
-                    <div class="w-20 h-1.5 bg-gray-800 rounded-full overflow-hidden">
-                      <div class={`h-full rounded-full ${barCls(op.medianS[defaultHw])}`}
-                           style={`width: ${barW(op.medianS[defaultHw])}%`}></div>
-                    </div>
-                  </td>
+        <div class="card overflow-hidden p-0">
+          <div class="overflow-x-auto">
+            <table class="w-full text-xs" id="shape-view-table">
+              <thead>
+                <tr class="border-b border-gray-800 bg-gray-900/50">
+                  <th class="text-left py-2.5 px-3 text-gray-400 font-medium w-5"></th>
+                  <th class="text-left py-2.5 px-3 text-gray-400 font-medium">Collection</th>
+                  <th class="text-left py-2.5 px-3 text-gray-400 font-medium">Operator</th>
+                  <th class="text-left py-2.5 px-3 text-gray-400 font-medium hidden sm:table-cell">dtype</th>
+                  <th class="text-left py-2.5 px-3 text-gray-400 font-medium hidden md:table-cell">Stage</th>
+                  <th class="text-right py-2.5 px-3 text-gray-400 font-medium">Shapes</th>
+                  <th class="text-right py-2.5 px-3 text-gray-400 font-medium hidden lg:table-cell">T<sub>SOL</sub> (med)</th>
+                  <th class="text-right py-2.5 px-3 text-gray-400 font-medium hidden lg:table-cell">T<sub>Prod</sub> (med)</th>
+                  <th class="text-right py-2.5 px-3 text-gray-400 font-medium">S (med)</th>
+                  <th class="py-2.5 px-3 text-gray-400 font-medium hidden sm:table-cell w-24"></th>
                 </tr>
-
-                {op.shapes.map((sh) => {
-                  const shMs = useMsUnit(sh.sol[defaultHw]);
+              </thead>
+              <tbody id="shape-view-tbody">
+                {rows.map((row) => {
+                  const rowMs = useMsUnit(row.medianSol[defaultHw]);
                   return (
-                  <tr class="hidden sv-shape-row border-b border-gray-800/10 bg-gray-900/30"
-                      data-parent={op.name}
-                      data-sol-raw-hw={JSON.stringify(Object.fromEntries((hardware as string[]).map(hw => [hw, sh.sol[hw]])))}
-                      data-prod-raw-hw={JSON.stringify(Object.fromEntries((hardware as string[]).map(hw => [hw, sh.prod[hw]])))}
-                      data-s-hw={JSON.stringify(Object.fromEntries((hardware as string[]).map(hw => [hw, sh.s[hw]])))}
-                      >
-                    <td class="py-1.5 px-3"></td>
-                    <td class="py-1.5 px-3"></td>
-                    <td class="py-1.5 px-3" colspan="4">
-                      <div class="pl-4 border-l-2 border-gray-800">
-                        <span class="text-gray-400 font-mono text-xs">#{sh.id}</span>
-                        <span class="text-gray-500 ml-2 text-xs">{sh.description}</span>
-                      </div>
-                    </td>
-                    <td class="py-1.5 px-3 text-right font-mono text-gray-400 hidden lg:table-cell sv-sol-cell whitespace-nowrap">
-                      {fmtAs(sh.sol[defaultHw], shMs, defaultHw)}
-                    </td>
-                    <td class="py-1.5 px-3 text-right font-mono text-brand-300 hidden lg:table-cell sv-prod-cell whitespace-nowrap">
-                      {fmtAs(sh.prod[defaultHw], shMs)}
-                    </td>
-                    <td class="py-1.5 px-3 text-right sv-s-text-cell whitespace-nowrap">
-                      <span class={`font-mono text-xs ${sTextCls(sh.s[defaultHw])}`}>
-                        {fmtS(sh.s[defaultHw])}
-                      </span>
-                    </td>
-                    <td class="py-1.5 px-3 hidden sm:table-cell sv-bar-cell">
-                      <div class="w-20 h-1.5 bg-gray-800 rounded-full overflow-hidden">
-                        <div class={`h-full rounded-full ${barCls(sh.s[defaultHw])}`}
-                             style={`width: ${barW(sh.s[defaultHw])}%; opacity: 0.7`}></div>
-                      </div>
-                    </td>
-                  </tr>
+                    <>
+                      <tr class="border-b border-gray-800/30 hover:bg-gray-800/30 transition-colors cursor-pointer sv-operator-row"
+                          data-key={row.key}
+                          data-collection={row.collectionId}
+                          data-sol-raw-hw={JSON.stringify(Object.fromEntries(hwList.map((hw) => [hw, row.medianSol[hw]])))}
+                          data-prod-hw={JSON.stringify(Object.fromEntries(hwList.map((hw) => [hw, row.medianProd[hw]])))}
+                          data-s-hw={JSON.stringify(Object.fromEntries(hwList.map((hw) => [hw, row.medianS[hw]])))}>
+                        <td class="py-2 px-3 text-gray-500 sv-chevron">&#x25B6;</td>
+                        <td class="py-2 px-3">
+                          {row.collectionId ? (
+                            <a href={`${base}/collection/${row.collectionId}`} class="text-gray-400 hover:text-brand-300 font-mono">{row.collectionId}</a>
+                          ) : (
+                            <span class="text-gray-500 font-mono">—</span>
+                          )}
+                        </td>
+                        <td class="py-2 px-3">
+                          <a href={`${base}/operator/${row.operatorId}`} class="hover:underline">
+                            <code class="text-white font-mono">{row.operatorId}</code>
+                          </a>
+                        </td>
+                        <td class="py-2 px-3 hidden sm:table-cell">
+                          <span class={`badge ${dtypeBadge(row.dtype)}`}>{row.dtype}</span>
+                        </td>
+                        <td class="py-2 px-3 text-gray-400 hidden md:table-cell">{row.stage || '—'}</td>
+                        <td class="py-2 px-3 text-right text-gray-300 font-mono">{row.shapeCount}</td>
+                        <td class="py-2 px-3 text-right font-mono text-gray-300 hidden lg:table-cell sv-sol-cell whitespace-nowrap">
+                          {fmtAs(row.medianSol[defaultHw], rowMs, defaultHw)}
+                        </td>
+                        <td class="py-2 px-3 text-right font-mono text-gray-300 hidden lg:table-cell sv-prod-cell whitespace-nowrap">
+                          {fmtAs(row.medianProd[defaultHw], rowMs)}
+                        </td>
+                        <td class="py-2 px-3 text-right sv-s-badge-cell whitespace-nowrap">
+                          <span class={`badge text-xs ${sBadgeCls(row.medianS[defaultHw])}`}>
+                            {fmtS(row.medianS[defaultHw])}
+                          </span>
+                        </td>
+                        <td class="py-2 px-3 hidden sm:table-cell sv-bar-cell">
+                          <div class="w-20 h-1.5 bg-gray-800 rounded-full overflow-hidden">
+                            <div class={`h-full rounded-full ${barCls(row.medianS[defaultHw])}`}
+                                 style={`width: ${barW(row.medianS[defaultHw])}%`}></div>
+                          </div>
+                        </td>
+                      </tr>
+
+                      {row.shapes.map((sh) => {
+                        const shMs = useMsUnit(sh.sol[defaultHw]);
+                        return (
+                          <tr class="hidden sv-shape-row border-b border-gray-800/10 bg-gray-900/30"
+                              data-parent={row.key}
+                              data-collection={row.collectionId}
+                              data-sol-raw-hw={JSON.stringify(Object.fromEntries(hwList.map((hw) => [hw, sh.sol[hw]])))}
+                              data-prod-raw-hw={JSON.stringify(Object.fromEntries(hwList.map((hw) => [hw, sh.prod[hw]])))}
+                              data-s-hw={JSON.stringify(Object.fromEntries(hwList.map((hw) => [hw, sh.s[hw]])))}>
+                            <td class="py-1.5 px-3"></td>
+                            <td class="py-1.5 px-3"></td>
+                            <td class="py-1.5 px-3" colspan="4">
+                              <div class="pl-4 border-l-2 border-gray-800">
+                                <span class="text-gray-400 font-mono text-xs">#{sh.id}</span>
+                                <span class="text-gray-500 ml-2 text-xs">{sh.description}</span>
+                              </div>
+                            </td>
+                            <td class="py-1.5 px-3 text-right font-mono text-gray-400 hidden lg:table-cell sv-sol-cell whitespace-nowrap">
+                              {fmtAs(sh.sol[defaultHw], shMs, defaultHw)}
+                            </td>
+                            <td class="py-1.5 px-3 text-right font-mono text-brand-300 hidden lg:table-cell sv-prod-cell whitespace-nowrap">
+                              {fmtAs(sh.prod[defaultHw], shMs)}
+                            </td>
+                            <td class="py-1.5 px-3 text-right sv-s-text-cell whitespace-nowrap">
+                              <span class={`font-mono text-xs ${sTextCls(sh.s[defaultHw])}`}>
+                                {fmtS(sh.s[defaultHw])}
+                              </span>
+                            </td>
+                            <td class="py-1.5 px-3 hidden sm:table-cell sv-bar-cell">
+                              <div class="w-20 h-1.5 bg-gray-800 rounded-full overflow-hidden">
+                                <div class={`h-full rounded-full ${barCls(sh.s[defaultHw])}`}
+                                     style={`width: ${barW(sh.s[defaultHw])}%; opacity: 0.7`}></div>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </>
                   );
                 })}
-              </>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
-    </div>
-
-    <div class="flex flex-wrap gap-4 mt-4 text-xs text-gray-500">
-      <div class="flex items-center gap-1.5">
-        <span class="inline-block w-2.5 h-2.5 rounded-full bg-white border border-white/40"></span>
-        <span>&gt; 100%</span>
-      </div>
-      <div class="flex items-center gap-1.5">
-        <span class="inline-block w-2.5 h-2.5 rounded-full bg-emerald-500"></span>
-        <span>33–100%</span>
-      </div>
-      <div class="flex items-center gap-1.5">
-        <span class="inline-block w-2.5 h-2.5 rounded-full bg-amber-500"></span>
-        <span>12–33%</span>
-      </div>
-      <div class="flex items-center gap-1.5">
-        <span class="inline-block w-2.5 h-2.5 rounded-full bg-red-500"></span>
-        <span>&lt; 12%</span>
-      </div>
-      <span class="ml-auto">S = T<sub>SOL</sub> / T<sub>Prod</sub>. Higher = closer to hardware limit.</span>
-    </div>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </>
+    )}
   </div>
 </div>
 
 <script>
-  const tbody = document.getElementById('shape-view-tbody')!;
-  const hwSelect = document.getElementById('sv-hw-select') as HTMLSelectElement;
-
-  // Expand / collapse
-  tbody.querySelectorAll('.sv-operator-row').forEach(row => {
-    row.addEventListener('click', (e) => {
-      if ((e.target as HTMLElement).closest('select, a')) return;
-      const opName = (row as HTMLElement).dataset.op!;
-      const chevron = row.querySelector('.sv-chevron')!;
-      const shapes = tbody.querySelectorAll(`.sv-shape-row[data-parent="${opName}"]`);
-      const isExpanded = chevron.textContent?.trim() === '▼';
-
-      if (isExpanded) {
-        chevron.textContent = '▶';
-        shapes.forEach(s => s.classList.add('hidden'));
-        row.classList.remove('bg-gray-800/40');
-      } else {
-        chevron.textContent = '▼';
-        shapes.forEach(s => s.classList.remove('hidden'));
-        row.classList.add('bg-gray-800/40');
-      }
-    });
-  });
-
-  // Helpers
-  const hwSpecsClient = JSON.parse(document.querySelector('[data-hw-specs]')?.getAttribute('data-hw-specs') || '{}');
-
-  function fmtS(s: number | null): string {
-    if (s == null) return '—';
-    if (s > 1.0) return (s * 100).toFixed(1) + '% ⚠';
-    return (s * 100).toFixed(1) + '%';
-  }
-
-  function fmtAs(us: number | null, ms: boolean, hw?: string): string {
-    if (us == null) return '—';
-    if (hw) {
-      const floor = hwSpecsClient[hw]?.launch_overhead_us;
-      if (floor != null && us <= floor + 0.01) {
-        return '< ' + floor.toFixed(1) + ' us';
-      }
+  function safeJsonParse<T>(raw: string | undefined | null, fallback: T): T {
+    if (!raw) return fallback;
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return fallback;
     }
-    return ms ? (us / 1000).toFixed(1) + ' ms' : us.toFixed(1) + ' us';
   }
 
-  function sColorClass(s: number | null, badge: boolean): string {
-    if (badge) {
-      if (s == null) return 'bg-gray-800 text-gray-500 border-gray-700';
-      if (s > 1.0) return 'bg-white/20 text-white border-white/40';
-      if (s >= 0.33) return 'bg-emerald-900/40 text-emerald-300 border-emerald-800';
-      if (s >= 0.125) return 'bg-amber-900/40 text-amber-300 border-amber-800';
-      return 'bg-red-900/40 text-red-300 border-red-800';
-    }
-    if (s == null) return 'text-gray-600';
-    if (s > 1.0) return 'text-white font-semibold';
-    if (s >= 0.33) return 'text-emerald-400';
-    if (s >= 0.125) return 'text-amber-400';
-    return 'text-red-400';
-  }
+  const tbody = document.getElementById('shape-view-tbody');
+  const hwSelect = document.getElementById('sv-hw-select') as HTMLSelectElement | null;
+  const colSelect = document.getElementById('sv-collection-select') as HTMLSelectElement | null;
+  const hwSpecsClient = safeJsonParse<Record<string, Record<string, any>>>(
+    document.querySelector('[data-hw-specs]')?.getAttribute('data-hw-specs'),
+    {},
+  );
 
-  function barColorClass(s: number | null): string {
-    if (s == null) return 'bg-gray-700';
-    if (s > 1.0) return 'bg-white';
-    if (s >= 0.33) return 'bg-emerald-500';
-    if (s >= 0.125) return 'bg-amber-500';
-    return 'bg-red-500';
-  }
+  const sBadgeCls = (s: number | null) =>
+    s == null ? 'bg-gray-800/50 text-gray-500 border-gray-700'
+    : s > 1.0 ? 'bg-red-900/40 text-red-300 border-red-800'
+    : s >= 0.6 ? 'bg-emerald-900/40 text-emerald-300 border-emerald-800'
+    : s >= 0.3 ? 'bg-amber-900/40 text-amber-300 border-amber-800'
+    : 'bg-gray-800 text-gray-300 border-gray-700';
 
-  // Hardware switch
-  function updateHw(hw: string) {
-    tbody.querySelectorAll('[data-sol-raw-hw]').forEach(row => {
-      const el = row as HTMLElement;
-      const solRawMap = JSON.parse(el.dataset.solRawHw || '{}');
-      const sMap = JSON.parse(el.dataset.sHw || '{}');
-      const solRaw: number | null = solRawMap[hw] ?? null;
-      const sVal: number | null = sMap[hw] ?? null;
-      const isOperator = el.classList.contains('sv-operator-row');
-      const ms = solRaw != null && solRaw >= 1000;
+  const sTextCls = (s: number | null) =>
+    s == null ? 'text-gray-600'
+    : s > 1.0 ? 'text-red-400'
+    : s >= 0.6 ? 'text-emerald-400'
+    : s >= 0.3 ? 'text-amber-400'
+    : 'text-gray-400';
 
-      const solCell = el.querySelector('.sv-sol-cell');
-      if (solCell) solCell.textContent = fmtAs(solRaw, ms, hw);
+  const barCls = (s: number | null) =>
+    s == null ? 'bg-gray-700'
+    : s > 1.0 ? 'bg-red-500'
+    : s >= 0.6 ? 'bg-emerald-500'
+    : s >= 0.3 ? 'bg-amber-500'
+    : 'bg-gray-500';
 
-      const prodMap = JSON.parse((isOperator ? el.dataset.prodHw : el.dataset.prodRawHw) || '{}');
-      const prodRaw: number | null = prodMap[hw] ?? null;
-      const prodCell = el.querySelector('.sv-prod-cell');
-      if (prodCell) prodCell.textContent = fmtAs(prodRaw, ms);
+  const barW = (s: number | null) =>
+    s == null ? 0 : Math.min(Math.max(s * 100, 0), 100);
 
-      if (isOperator) {
-        el.dataset.sol = String(solRaw ?? 0);
-        el.dataset.prod = String(prodRaw ?? 0);
-        el.dataset.s = String(sVal ?? 0);
-        const badgeCell = el.querySelector('.sv-s-badge-cell');
-        if (badgeCell) {
-          badgeCell.innerHTML = `<span class="badge text-xs ${sColorClass(sVal, true)}">${fmtS(sVal)}</span>`;
-        }
-      } else {
-        const textCell = el.querySelector('.sv-s-text-cell');
-        if (textCell) {
-          textCell.innerHTML = `<span class="font-mono text-xs ${sColorClass(sVal, false)}">${fmtS(sVal)}</span>`;
-        }
-      }
-
-      const barCell = el.querySelector('.sv-bar-cell');
-      if (barCell) {
-        const w = sVal != null && sVal > 0 ? Math.min(sVal * 100, 100) : 0;
-        const bCls = barColorClass(sVal);
-        const opacity = isOperator ? '1' : '0.7';
-        barCell.innerHTML = `<div class="w-20 h-1.5 bg-gray-800 rounded-full overflow-hidden"><div class="h-full rounded-full ${bCls}" style="width: ${w}%; opacity: ${opacity}"></div></div>`;
-      }
-    });
-  }
-
-  hwSelect.addEventListener('change', () => {
-    if (hwSelect.value) updateHw(hwSelect.value);
-  });
-
-  // Sort
-  let currentSort = { key: '', asc: true };
-  const svSortableThs = document.getElementById('shape-view-table')!.querySelectorAll('[data-sv-sort]');
-
-  function updateSvSortArrows() {
-    svSortableThs.forEach(th => {
-      const arrow = th.querySelector('.sort-arrow');
-      if (!arrow) return;
-      const key = (th as HTMLElement).dataset.svSort!;
-      if (key === currentSort.key) {
-        arrow.innerHTML = currentSort.asc ? '&#x25B4;' : '&#x25BE;';
-        arrow.classList.remove('text-gray-600');
-        arrow.classList.add('text-white');
-      } else {
-        arrow.innerHTML = '&#x25B4;&#x25BE;';
-        arrow.classList.remove('text-white');
-        arrow.classList.add('text-gray-600');
-      }
-    });
-  }
-
-  svSortableThs.forEach(th => {
-    th.addEventListener('click', () => {
-      const key = (th as HTMLElement).dataset.svSort!;
-      if (currentSort.key === key) currentSort.asc = !currentSort.asc;
-      else currentSort = { key, asc: true };
-      updateSvSortArrows();
-
-      const opRows = Array.from(tbody.querySelectorAll('.sv-operator-row')) as HTMLElement[];
-
-      opRows.sort((a, b) => {
-        let va: any, vb: any;
-        if (key === 'id') {
-          va = a.dataset.opId || ''; vb = b.dataset.opId || '';
-        } else if (key === 'name') {
-          va = a.dataset.op || ''; vb = b.dataset.op || '';
-        } else if (key === 'dtype') {
-          va = a.dataset.opDtype || ''; vb = b.dataset.opDtype || '';
-        } else if (key === 'phase') {
-          va = a.dataset.opPhase || ''; vb = b.dataset.opPhase || '';
-        } else if (key === 'shapes') {
-          va = parseInt(a.dataset.shapes || '0'); vb = parseInt(b.dataset.shapes || '0');
-        } else if (key === 'sol') {
-          va = parseFloat(a.dataset.sol || '0'); vb = parseFloat(b.dataset.sol || '0');
-        } else if (key === 'prod') {
-          va = parseFloat(a.dataset.prod || '0'); vb = parseFloat(b.dataset.prod || '0');
-        } else if (key === 's') {
-          va = parseFloat(a.dataset.s || '0'); vb = parseFloat(b.dataset.s || '0');
-        }
-        if (va < vb) return currentSort.asc ? -1 : 1;
-        if (va > vb) return currentSort.asc ? 1 : -1;
-        return 0;
-      });
-
-      opRows.forEach(opRow => {
-        tbody.appendChild(opRow);
-        const opName = opRow.dataset.op!;
-        tbody.querySelectorAll(`.sv-shape-row[data-parent="${opName}"]`).forEach(sr => {
-          tbody.appendChild(sr);
-        });
+  if (tbody) {
+    tbody.querySelectorAll('.sv-operator-row').forEach((row) => {
+      row.addEventListener('click', (e) => {
+        if ((e.target as HTMLElement).closest('select, a')) return;
+        const key = (row as HTMLElement).dataset.key!;
+        const chevron = row.querySelector('.sv-chevron')!;
+        const shapes = tbody.querySelectorAll(`.sv-shape-row[data-parent="${CSS.escape(key)}"]`);
+        const isExpanded = chevron.textContent?.trim() === '▼';
+        chevron.textContent = isExpanded ? '▶' : '▼';
+        shapes.forEach((s) => s.classList.toggle('hidden', isExpanded));
+        row.classList.toggle('bg-gray-800/40', !isExpanded);
       });
     });
-  });
 
-  // Default sort by ID
-  const idTh = document.querySelector('#shape-view-table [data-sv-sort="id"]') as HTMLElement;
-  if (idTh) idTh.click();
+    colSelect?.addEventListener('change', () => {
+      const selected = colSelect.value;
+      tbody.querySelectorAll('.sv-operator-row').forEach((row) => {
+        const el = row as HTMLElement;
+        const show = !selected || el.dataset.collection === selected;
+        el.style.display = show ? '' : 'none';
+        if (!show) {
+          const key = el.dataset.key!;
+          const chevron = el.querySelector('.sv-chevron');
+          if (chevron) chevron.textContent = '▶';
+          el.classList.remove('bg-gray-800/40');
+          tbody.querySelectorAll(`.sv-shape-row[data-parent="${CSS.escape(key)}"]`).forEach((s) => {
+            s.classList.add('hidden');
+          });
+        }
+      });
+    });
+
+    const fmtS = (s: number | null) =>
+      s == null ? '—' : s > 1.0 ? `${(s * 100).toFixed(1)}% ⚠` : `${(s * 100).toFixed(1)}%`;
+
+    const fmtAs = (us: number | null, ms: boolean, hw?: string) => {
+      if (us == null) return '—';
+      if (hw) {
+        const floor = hwSpecsClient[hw]?.launch_overhead_us;
+        if (floor != null && us <= floor + 0.01) return `< ${floor.toFixed(1)} us`;
+      }
+      return ms ? `${(us / 1000).toFixed(1)} ms` : `${us.toFixed(1)} us`;
+    };
+
+    hwSelect?.addEventListener('change', () => {
+      const hw = hwSelect.value;
+      if (!hw) return;
+      tbody.querySelectorAll('[data-sol-raw-hw]').forEach((row) => {
+        const el = row as HTMLElement;
+        const solRawMap = safeJsonParse<Record<string, number | null>>(el.dataset.solRawHw, {});
+        const sMap = safeJsonParse<Record<string, number | null>>(el.dataset.sHw, {});
+        const solRaw: number | null = solRawMap[hw] ?? null;
+        const sVal: number | null = sMap[hw] ?? null;
+        const isOp = el.classList.contains('sv-operator-row');
+        const ms = solRaw != null && solRaw >= 1000;
+
+        const solCell = el.querySelector('.sv-sol-cell');
+        if (solCell) solCell.textContent = fmtAs(solRaw, ms, hw);
+
+        const prodMap = safeJsonParse<Record<string, number | null>>(
+          isOp ? el.dataset.prodHw : el.dataset.prodRawHw,
+          {},
+        );
+        const prodRaw: number | null = prodMap[hw] ?? null;
+        const prodCell = el.querySelector('.sv-prod-cell');
+        if (prodCell) prodCell.textContent = fmtAs(prodRaw, ms);
+
+        const sCell = el.querySelector(isOp ? '.sv-s-badge-cell span' : '.sv-s-text-cell span');
+        if (sCell) {
+          sCell.textContent = fmtS(sVal);
+          sCell.className = isOp
+            ? `badge text-xs ${sBadgeCls(sVal)}`
+            : `font-mono text-xs ${sTextCls(sVal)}`;
+        }
+
+        const barInner = el.querySelector('.sv-bar-cell > div > div') as HTMLElement | null;
+        if (barInner) {
+          barInner.className = `h-full rounded-full ${barCls(sVal)}`;
+          barInner.style.width = `${barW(sVal)}%`;
+        }
+      });
+    });
+  }
 </script>

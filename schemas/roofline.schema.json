@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/alibaba/atrex-bench/schemas/roofline.schema.json",
+  "title": "Atrex-Bench Collection Operator Roofline (V2)",
+  "description": "Per-shape semantic compute (W) and memory traffic (Q_read, Q_write) bounds, with optional cached SOL_time_ms per hardware profile.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["shapes"],
+  "properties": {
+    "shapes": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": [
+          "semantic_W_flops",
+          "semantic_Q_read_bytes",
+          "semantic_Q_write_bytes"
+        ],
+        "properties": {
+          "semantic_W_flops": {
+            "oneOf": [
+              { "type": "null" },
+              {
+                "type": "object",
+                "additionalProperties": {
+                  "oneOf": [
+                    { "type": "null" },
+                    { "type": "number", "minimum": 0 }
+                  ]
+                }
+              }
+            ]
+          },
+          "semantic_Q_read_bytes": {
+            "oneOf": [
+              { "type": "null" },
+              { "type": "number", "minimum": 0 }
+            ]
+          },
+          "semantic_Q_write_bytes": {
+            "oneOf": [
+              { "type": "null" },
+              { "type": "number", "minimum": 0 }
+            ]
+          },
+          "SOL_time_ms": {
+            "type": "object",
+            "additionalProperties": {
+              "oneOf": [
+                { "type": "null" },
+                { "type": "number", "minimum": 0 }
+              ]
+            }
+          },
+          "bottleneck": {
+            "oneOf": [
+              { "type": "null" },
+              {
+                "type": "string",
+                "enum": ["compute", "memory", "balanced", "no_compute", "communication"]
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

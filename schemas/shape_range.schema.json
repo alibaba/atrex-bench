@@ -1,0 +1,119 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/alibaba/atrex-bench/schemas/shape_range.schema.json",
+  "title": "Atrex-Bench Collection Operator Shape Range (V2)",
+  "description": "Agent-visible reachable input domain and executable cross-field invariants for an operator inside a collection.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["init_kwargs", "input_kwargs", "cross_field_invariants"],
+  "properties": {
+    "init_kwargs": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/value_spec" }
+        }
+      ]
+    },
+    "input_kwargs": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/value_spec" }
+    },
+    "cross_field_invariants": {
+      "type": "array",
+      "description": "Boolean Python expressions evaluated by a bounded AST evaluator (max length 512 chars, max 128 AST nodes, max depth 16) supporting boolean ops (and/or/not), comparisons (==, !=, <, <=, >, >=, in, not in), numeric arithmetic (+, -, *, //, %, unary -), constant/negative subscripts, and built-ins len/max/min/sum/set/sorted.",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 512
+      }
+    }
+  },
+  "$defs": {
+    "value_spec": {
+      "oneOf": [
+        { "type": "null" },
+        { "type": "boolean" },
+        { "type": "number" },
+        { "type": "string" },
+        { "type": "array" },
+        { "$ref": "#/$defs/domain_spec" },
+        { "$ref": "#/$defs/nested_mapping_spec" }
+      ]
+    },
+    "domain_spec": {
+      "oneOf": [
+        { "$ref": "#/$defs/typed_domain_spec" },
+        { "$ref": "#/$defs/one_of_domain_spec" }
+      ]
+    },
+    "one_of_domain_spec": {
+      "type": "object",
+      "required": ["one_of"],
+      "additionalProperties": false,
+      "properties": {
+        "one_of": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/value_spec" }
+        }
+      }
+    },
+    "typed_domain_spec": {
+      "type": "object",
+      "required": ["type"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["null", "integer", "number", "boolean", "string", "array", "object"]
+        },
+        "min": { "type": "number" },
+        "max": { "type": "number" },
+        "values": {
+          "type": "array",
+          "minItems": 1
+        },
+        "length": {
+          "oneOf": [
+            { "type": "integer", "minimum": 0 },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "min": { "type": "integer", "minimum": 0 },
+                "max": { "type": "integer", "minimum": 0 }
+              }
+            }
+          ]
+        },
+        "min_length": { "type": "integer", "minimum": 0 },
+        "max_length": { "type": "integer", "minimum": 0 },
+        "items": { "$ref": "#/$defs/value_spec" },
+        "positions": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/value_spec" }
+        },
+        "properties": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/value_spec" }
+        },
+        "required": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "nested_mapping_spec": {
+      "type": "object",
+      "not": {
+        "anyOf": [
+          { "required": ["type"] },
+          { "required": ["one_of"] }
+        ]
+      },
+      "additionalProperties": { "$ref": "#/$defs/value_spec" }
+    }
+  }
+}

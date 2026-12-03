@@ -20,10 +20,12 @@ Atrex-Bench measures whether an **agent platform + model** stack can turn a PyTo
 into a DSL kernel that **compiles**, **runs correctly**, and **approaches the achievable
 hardware peak** (speed-of-light, SOL).
 
-Every operator ships as a small, self-contained directory: an executable PyTorch `Model`, an
-input generator, a shape spec, and hidden source-aware metadata. The evaluator runs a candidate
-through three stages — compile → correctness → performance — and reports SOL efficiency against
-a cached roofline.
+Every benchmark target pairs a **shared PyTorch operator** (`data/operators/<op>/reference.py`)
+with a **deployment-scoped collection workload** (`data/collections/<cid>/operators/<op>/`)
+carrying its input generator, agent-visible shape domain (`shape_range.json`), hidden concrete
+evaluation shapes (`shape_cases.json`), sanitized metadata, and cached roofline bounds. The
+evaluator runs a candidate through three stages — compile → correctness → performance — and
+reports SOL efficiency against the hardware roofline.
 
 <p align="center">
   <img src="assets/atrex-bench-pipeline.png" alt="Atrex-Bench pipeline from production traces to roofline scoring" width="100%">
@@ -36,15 +38,19 @@ a cached roofline.
 
 ## Highlights
 
-- **30 operators**, mostly derived from real production traces (vLLM / SGLang / AITER / rtp-llm).
+- **V2 Operator + Collection architecture**: shared PyTorch references live once under
+  `data/operators/`, while each production deployment (`model × stage × hardware × parallelism`)
+  lives under `data/collections/` with its own weights, `shape_range.json`, hidden
+  `shape_cases.json`, and roofline bounds.
 - **4 DSL backends** out of the box: Triton, Gluon, FlyDSL, CuteDSL.
 - **Multi-vendor GPUs**: the same operators, references, and evaluator run on both AMD (ROCm) and NVIDIA (CUDA), with prebuilt images for each.
-- **Three-stage evaluator**: compile, numerical correctness, and performance vs. roofline SOL.
+- **Three-stage evaluator**: compile, numerical correctness, and performance vs. roofline SOL, supporting native V2 (`--collection`/`--operator`) and backward-compatible V1 `--reference-dir` bundles.
 - **Generation harness** that drives an LLM CLI (Claude Code / Codex) inside a scoped workspace.
 - **Optional optimization agent**: [Atrex Kernel Agent](https://github.com/alibaba/atrex-kernel-agent)
   provides a profile-driven workflow for GPU kernel implementation and iterative optimization.
 - **Leak-resistant by design**: a one-shot cleanup strips the checkout to the agent-visible
-  surface, and provenance / roofline numbers are never staged for the agent.
+  surface (`reference.py`, `input.py`, `shape_range.json`); `shape_cases.json`,
+  `collection.json`, `metadata.json`, and `roofline.json` are never staged for the agent.
 
 ## Environment
 
@@ -129,25 +135,27 @@ and **strip those files in place** before generating; evaluation uses its own fr
 `git clone` the repo, run the cleanup script, then generate:
 
 ```bash
+set -euo pipefail
 git clone https://github.com/alibaba/atrex-bench.git && cd atrex-bench
 source /opt/venv/bin/activate                    # activate the bundled venv (ROCm image)
-python scripts/cleanup_for_generation.py        # strip the answer files in place
-pip install -e . --no-deps --no-build-isolation  # deps already ship in the image
-
+python scripts/cleanup_for_generation.py && \
+pip install -e . --no-deps --no-build-isolation && \
 python scripts/run_generate.py \
-  --operator attention_forward \
+  --collection <collection_id> \
+  --operator <operator_id> \
   --backend flydsl \
   --cli claude \
-  --output-dir outputs/attention_forward_flydsl \
+  --output-dir outputs/<collection_id>/<operator_id>_flydsl \
   --mirror-trace
 ```
 
-`cleanup_for_generation.py` keeps only each operator's `reference.py` / `input.py` /
-`shapes.json`, the `prompt/` templates, and the generation runner; it deletes
-`metadata.json`, `roofline.json`, `configs/`, the evaluator, `tests/`, the README, and the
-`.git` history, so provenance and SOL targets cannot leak. It rewrites the checkout **in
-place** — copy out your generated kernel before evaluating, and never run cleanup in an
-evaluation session.
+`cleanup_for_generation.py` keeps only each V2 operator's `reference.py` / `input.py` /
+`shape_range.json` (or legacy V1 `shapes.json`), the `prompt/` templates, and the minimal
+generation runner; it deletes `shape_cases.json`, `collection.json`, `metadata.json`,
+`roofline.json`, `solution.py`, `schemas/`, `configs/`, the evaluator, `tests/`, docs, and the
+`.git` history so evaluation shapes, provenance, and SOL targets cannot leak. It rewrites the
+checkout **in place** — copy out your generated kernel before evaluating, and never run cleanup
+in an evaluation session.
 
 - Backends: `triton`, `gluon`, `flydsl`, `cutedsl`. CLI: `--cli claude` (default) or `--cli codex`.
 - Each run writes `generated_kernel.py` plus a `generation.json` bundle and a trace sidecar
@@ -177,11 +185,12 @@ sed -i "s/for the target GPU/for the ${TARGET_GPU} GPU/" \
 
 CLAUDE_CONFIG_DIR="$AKA_HOME/.claude" \
 python scripts/run_generate.py \
-  --operator attention_forward \
+  --collection <collection_id> \
+  --operator <operator_id> \
   --backend flydsl \
   --template prompt/flydsl/generate_kernel_with_optimizer.md \
   --cli claude \
-  --output-dir outputs/attention_forward_flydsl_agent \
+  --output-dir outputs/<collection_id>/<operator_id>_flydsl_agent \
   --mirror-trace \
   --skill
 ```
@@ -204,16 +213,21 @@ source /opt/venv/bin/activate                    # activate the bundled venv (RO
 pip install -e . --no-deps --no-build-isolation  # deps already ship in the image
 
 python scripts/run_eval.py \
-  --input path/to/attention_forward_flydsl/generated_kernel.py \
-  --reference-dir data/attention_forward \
-  --output results/attention_forward_flydsl \
+  --input path/to/generated_kernel.py \
+  --collection <collection_id> \
+  --operator <operator_id> \
+  --data-dir data \
+  --output results/run \
   --num-correctness-cases 5 \
   --bench-iters 3
 ```
 
 - `--input` — the candidate from the generate stage (a single file exposing `class Model`).
   Bring the `generated_kernel.py` you produced into this session and point `--input` at it.
-- `--reference-dir` — an operator directory under `data/`.
+- `--collection` + `--operator` (with optional `--data-dir`, default `data`) — selects a V2
+  collection appearance (`data/collections/<cid>/operators/<op>`). You may also pass
+  `--reference-dir data/collections/<cid>/operators/<op>` directly, or point `--reference-dir`
+  at a legacy V1 flat operator directory for backward compatibility.
 - `--num-correctness-cases` / `--bench-iters` — correctness samples per shape (default 1) and
   timed perf iterations (default 100).
 - The output directory archives every input artifact plus `eval_result.json`.
@@ -221,7 +235,11 @@ python scripts/run_eval.py \
 Measure the `torch.compile` baseline instead of a candidate:
 
 ```bash
-python scripts/run_eval.py --torch-compile --reference-dir data/attention_forward --output results/torch_compile
+python scripts/run_eval.py \
+  --torch-compile \
+  --collection <collection_id> \
+  --operator <operator_id> \
+  --output results/torch_compile
 ```
 
 Compare a candidate (B) with a baseline (A) using a counterbalanced A-B-B-A
@@ -231,8 +249,9 @@ schedule in one evaluator invocation:
 python scripts/run_eval.py \
   --baseline-input path/to/baseline_kernel.py \
   --input path/to/candidate_kernel.py \
-  --reference-dir data/attention_forward \
-  --output results/attention_forward_abba
+  --collection <collection_id> \
+  --operator <operator_id> \
+  --output results/run_abba
 ```
 
 Each of the four runs performs the full compile, correctness, and performance
@@ -265,7 +284,8 @@ explicit `--shape-ids` subset and merge the report automatically:
 
 ```bash
 python scripts/run_eval.py --distribution ray_data --ray-max-workers 4 \
-  --ray-shapes-per-shard 1 --input candidate.py --reference-dir data/attention_forward \
+  --ray-shapes-per-shard 1 --input candidate.py \
+  --collection <collection_id> --operator <operator_id> \
   --output results/distributed
 ```
 
@@ -302,81 +322,78 @@ for the bounded worker pool, result commits, retries and cleanup mapped to code.
 ```text
 atrex-bench/
 ├── configs/            # hardware SKU profiles (roofline peaks)
-├── data/               # one directory per operator (+ data/README.md)
+├── data/               # V2 dataset root: operators/ + collections/ (+ data/README.md)
+├── docs/               # V2 schema, CLI contract, roofline, clock-lock, Ray Data docs
 ├── prompt/             # generation-stage prompt templates
-├── scripts/            # CLI entrypoints: generate, cleanup, eval, roofline, trace
-├── src/atrex_bench/    # package: generation runner, evaluator, roofline
-└── tests/              # unit + end-to-end tests
+├── schemas/            # Draft 2020-12 JSON Schemas for V2 dataset files
+├── scripts/            # CLI entrypoints: validate, generate, cleanup, eval, roofline
+├── site/               # Astro static benchmark portal (Collection + Operator views)
+├── src/atrex_bench/    # package: dataset resolver/validator, generator, evaluator, SDK
+└── tests/              # unit + end-to-end tests (including synthetic V2 fixtures)
 ```
 
-## Data Format
+## Data Format (V2)
 
-Each operator directory is self-describing:
+Atrex-Bench V2 decouples shared operator semantics (`data/operators/`) from deployment-scoped
+workloads (`data/collections/`):
 
 ```text
-data/<operator>/
-├── reference.py    # class Model(nn.Module) — definition only
-├── input.py        # _make_inputs(**kwargs) -> dict[str, Tensor]
-├── shapes.json     # shape spec keyed by id (init_kwargs + input_kwargs)
-├── metadata.json   # id, dtype, input/output dtypes, origin    (hidden from agent)
-└── roofline.json   # cached W / Q / SOL_time_ms per device     (hidden from agent)
+data/
+├── operators/<operator_id>/
+│   └── reference.py        # shared class Model(nn.Module)                (agent-visible)
+└── collections/<collection_id>/
+    ├── collection.json     # model, stage, hardware, parallelism, traffic (hidden)
+    └── operators/<operator_id>/
+        ├── input.py          # _make_inputs(**kwargs) -> dict[str, Tensor] (agent-visible)
+        ├── shape_range.json  # domain + cross_field_invariants             (agent-visible)
+        ├── shape_cases.json  # concrete evaluation shapes                  (hidden)
+        ├── metadata.json     # weight, sanitized origin, T_Prod, contracts (hidden)
+        └── roofline.json     # cached W / Q / SOL_time_ms per device       (hidden)
 ```
 
-See [`data/README.md`](data/README.md) for the full schema and the data-maintenance workflow.
+See [`data/README.md`](data/README.md) and [`docs/dataset_schema_v2.md`](docs/dataset_schema_v2.md)
+for the complete V2 schema specification, validation commands, and maintenance workflow.
 
-## Operators
+Validate a V2 dataset and its roofline cache:
 
-`data/` ships **30** operator directories, each following the same five-file contract above.
-Most are trace-derived (`status: "trace_reference"`); the rest are curated.
-`data/operator_importance.json` holds trace-based prioritization scores.
+```bash
+# For a populated V2 dataset (pass --allow-empty on the empty skeleton before collections are published)
+python scripts/validate_dataset.py --data-dir data --allow-empty
+python scripts/validate_dataset.py --data-dir tests/fixtures/v2_dataset
+python scripts/static_roofline_check.py --data-root data --allow-empty
+python scripts/static_roofline_check.py --data-root tests/fixtures/v2_dataset
+```
 
-<details>
-<summary>Full operator list</summary>
-<table>
-<thead>
-<tr><th>Operator</th><th>id</th><th>dtype</th><th>Upstream</th><th>Status</th></tr>
-</thead>
-<tbody>
-<tr><td><code>attention_forward</code></td><td><code>atrex_001</code></td><td><code>bf16</code></td><td><code>vllm.attention_forward_varlen</code></td><td><code>trace_reference</code></td></tr>
-<tr><td><code>block_scaled_mm</code></td><td><code>atrex_002</code></td><td><code>fp8_e4m3</code></td><td><code>vllm.w8a8_triton_block_scaled_mm</code></td><td><code>curated</code></td></tr>
-<tr><td><code>causal_conv1d</code></td><td><code>atrex_003</code></td><td><code>bf16</code></td><td><code>sglang.causal_conv1d_fn</code></td><td><code>trace_reference</code></td></tr>
-<tr><td><code>chunk_delta_rule_output</code></td><td><code>atrex_004</code></td><td><code>bf16</code></td><td><code>sglang/vllm.chunk_fwd_o</code></td><td><code>trace_reference</code></td></tr>
-<tr><td><code>chunk_gated_delta_rule_state</code></td><td><code>atrex_005</code></td><td><code>bf16</code></td><td><code>sglang/vllm.chunk_gated_delta_rule_fwd_h</code></td><td><code>trace_reference</code></td></tr>
-<tr><td><code>fp8_blockscale_fused_moe</code></td><td><code>atrex_006</code></td><td><code>fp8_e4m3</code></td><td><code>aiter.fmoe_fp8_blockscale_g1u1</code></td><td><code>trace_reference</code></td></tr>
-<tr><td><code>fp8_dynamic_per_token_quant</code></td><td><code>atrex_007</code></td><td><code>fp8_e4m3</code></td><td><code>rtp-llm.dynamic_per_token_scaled_quant</code></td><td><code>trace_reference</code></td></tr>
-<tr><td><code>fused_add_rms_norm</code></td><td><code>atrex_008</code></td><td><code>bf16</code></td><td><code>vllm.fused_add_rms_norm</code></td><td><code>trace_reference</code></td></tr>
-<tr><td><code>fused_moe</code></td><td><code>atrex_009</code></td><td><code>bf16</code></td><td><code>vllm.fused_experts</code></td><td><code>curated</code></td></tr>
-<tr><td><code>fused_qk_rmsnorm</code></td><td><code>atrex_010</code></td><td><code>fp16</code></td><td><code>rtp-llm.fusedQkRmsNorm</code></td><td><code>trace_reference</code></td></tr>
-<tr><td><code>fused_qkv_rope</code></td><td><code>atrex_011</code></td><td><code>fp16</code></td><td><code>rtp-llm.add_fusedQKV_bias_transpose_prefill_kernel</code></td><td><code>trace_reference</code></td></tr>
-<tr><td><code>fused_rmsnorm_quant</code></td><td><code>atrex_012</code></td><td><code>fp8_e4m3</code></td><td><code>aiter.rmsnorm2d_fwd_with_add_dynamicquant</code></td><td><code>trace_reference</code></td></tr>
-<tr><td><code>gated_delta_rule_update</code></td><td><code>atrex_013</code></td><td><code>bf16</code></td><td><code>sglang/vllm.fused_sigmoid_gating_delta_rule_update</code></td><td><code>trace_reference</code></td></tr>
-<tr><td><code>gated_rms_norm</code></td><td><code>atrex_014</code></td><td><code>bf16</code></td><td><code>sglang.rms_norm_gated</code></td><td><code>trace_reference</code></td></tr>
-<tr><td><code>l2_norm</code></td><td><code>atrex_015</code></td><td><code>bf16</code></td><td><code>vllm.l2norm_fwd</code></td><td><code>trace_reference</code></td></tr>
-<tr><td><code>layer_norm</code></td><td><code>atrex_016</code></td><td><code>bf16</code></td><td><code>vllm.layer_norm</code></td><td><code>trace_reference</code></td></tr>
-<tr><td><code>linear_sigmoid_mul</code></td><td><code>atrex_017</code></td><td><code>bf16</code></td><td><code>sglang.sgl_kernel.fused_linear_sigmoid_mul</code></td><td><code>trace_reference</code></td></tr>
-<tr><td><code>mla_decode_attention</code></td><td><code>atrex_018</code></td><td><code>bf16</code></td><td><code>aiter.mla_decode_stage1_asm_fwd</code></td><td><code>trace_reference</code></td></tr>
-<tr><td><code>moe_align_block_size</code></td><td><code>atrex_019</code></td><td><code>int32</code></td><td><code>vllm.moe_align_block_size</code></td><td><code>trace_reference</code></td></tr>
-<tr><td><code>moe_count_and_sort</code></td><td><code>atrex_020</code></td><td><code>int32</code></td><td><code>vllm.moe_count_and_sort_expert_tokens</code></td><td><code>trace_reference</code></td></tr>
-<tr><td><code>moe_sum_reduce</code></td><td><code>atrex_021</code></td><td><code>bf16</code></td><td><code>sglang.moe_sum_reduce_triton</code></td><td><code>trace_reference</code></td></tr>
-<tr><td><code>moe_topk_gating_softmax</code></td><td><code>atrex_022</code></td><td><code>fp32</code></td><td><code>vllm.moe_topk_gating_softmax</code></td><td><code>trace_reference</code></td></tr>
-<tr><td><code>mrope</code></td><td><code>atrex_023</code></td><td><code>bf16</code></td><td><code>vllm/sglang.triton_mrope</code></td><td><code>trace_reference</code></td></tr>
-<tr><td><code>paged_attention_decode</code></td><td><code>atrex_024</code></td><td><code>bf16</code></td><td><code>rtp-llm.paged_attention_rocm</code></td><td><code>trace_reference</code></td></tr>
-<tr><td><code>per_token_group_quant_fp8</code></td><td><code>atrex_025</code></td><td><code>fp8_e4m3</code></td><td><code>vllm.per_token_group_quant_fp8</code></td><td><code>curated</code></td></tr>
-<tr><td><code>reshape_and_cache</code></td><td><code>atrex_026</code></td><td><code>bf16</code></td><td><code>vllm.reshape_and_cache_flash</code></td><td><code>trace_reference</code></td></tr>
-<tr><td><code>rms_norm</code></td><td><code>atrex_027</code></td><td><code>bf16</code></td><td><code>vllm.rms_norm</code></td><td><code>trace_reference</code></td></tr>
-<tr><td><code>silu_and_mul</code></td><td><code>atrex_028</code></td><td><code>bf16</code></td><td><code>vllm.vllm_silu_and_mul</code></td><td><code>trace_reference</code></td></tr>
-<tr><td><code>topk_filter</code></td><td><code>atrex_029</code></td><td><code>fp32</code></td><td><code>vllm</code> / FlashInfer top-k masking</td><td><code>curated</code></td></tr>
-<tr><td><code>unified_attention</code></td><td><code>atrex_030</code></td><td><code>bf16</code></td><td><code>vllm.unified_attention</code></td><td><code>curated</code></td></tr>
-</tbody>
-</table>
-</details>
+## Datasets & Legacy V1 Archive
 
-When adding or reshaping operator data, keep `shapes.json` and `roofline.json` aligned and
-refresh `SOL_time_ms` through `scripts/roofline.py`.
+Curated V2 production benchmark collections are published under `data/collections/` and
+`data/operators/` in incremental dataset releases. Until the first V2 collection lands on `main`,
+`data/` ships as an empty validated V2 skeleton; for local V2 end-to-end testing and CI, use the
+bundled synthetic V2 dataset at `tests/fixtures/v2_dataset/`.
+
+The initial **30** flat-layout V1 operators (`atrex_001`–`atrex_030`) are preserved unmodified
+under the immutable [`v0.1.0`](https://github.com/alibaba/atrex-bench/releases/tag/v0.1.0)
+release tag. Downstream callers that expect legacy flat `data/<op>/{reference.py,input.py,shapes.json}`
+directories can retrieve the pinned V1 corpus directly:
+
+```bash
+# Option 1: shallow clone pinned to v0.1.0
+git clone --branch v0.1.0 --depth 1 https://github.com/alibaba/atrex-bench.git atrex-bench-v0.1.0
+
+# Option 2: export only the V1 data/ tree from an existing clone
+git fetch origin tag v0.1.0
+mkdir -p /tmp/atrex-v1 && git archive v0.1.0 data | tar -x -C /tmp/atrex-v1
+```
+
+The evaluator remains backward-compatible with V1 `--reference-dir` bundles.
+
+When adding or updating collection data, keep `shape_range.json`, `shape_cases.json`,
+`metadata.json`, and `roofline.json` aligned, refresh `SOL_time_ms` through
+`scripts/roofline.py`, and verify with `scripts/validate_dataset.py` and
+`scripts/static_roofline_check.py`.
 
 See [SOL semantics](docs/roofline_semantics.md) for the optional dispatch-latency
-floor. Use `scripts/static_roofline_check.py` to validate saved SOL values and
-compare them with production latency on the matching device without running kernels.
+floor.
 
 ## Citation
 

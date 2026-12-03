@@ -1,0 +1,41 @@
+{
+  "schema_version": "atrex.collection.v2",
+  "stage": "decode",
+  "coverage": {
+    "scope": "selected_operators",
+    "excluded_families": [
+      "communication"
+    ]
+  },
+  "traffic": {
+    "kind": "synthetic_decode_fixture",
+    "request_concurrency": 8
+  },
+  "deployment": {
+    "hardware_profile_id": "H20",
+    "accelerator_count": 2,
+    "serving_mode": "disaggregated_decode",
+    "parallelism": {
+      "tp": 2,
+      "dp": 1,
+      "ep": 1
+    },
+    "model": {
+      "id": "Demo-LLM-7B",
+      "revision": "fixture-rev-1",
+      "runtime_dtype": "bfloat16",
+      "weight_quantization": "none"
+    },
+    "runtime": {
+      "framework": "vLLM",
+      "version": "0.11.0"
+    },
+    "engine": {
+      "max_num_batched_tokens": 64,
+      "max_num_seqs": 64
+    }
+  },
+  "source": {
+    "kind": "synthetic_test_fixture"
+  }
+}

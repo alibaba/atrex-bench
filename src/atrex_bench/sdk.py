@@ -15,14 +15,10 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import BinaryIO
 
+from atrex_bench.dataset.resolver import resolve_reference_bundle
+
 _PATH_CONFIG_KEYS = frozenset(
-    {"input", "baseline_input", "reference_dir", "output", "checkpoint_dir"}
-)
-_REFERENCE_FILENAMES = (
-    "reference.py",
-    "input.py",
-    "shapes.json",
-    "metadata.json",
+    {"input", "baseline_input", "reference_dir", "data_dir", "output", "checkpoint_dir"}
 )
 _EVAL_MODE_CANDIDATE = "candidate"
 _EVAL_MODE_ABBA = "abba"
@@ -100,18 +96,59 @@ def _validate_launch_paths(config: Mapping[str, object]) -> None:
         allowed = ", ".join(sorted(_EVAL_MODES))
         raise AtrexConfigError(f"eval_mode must be one of: {allowed}")
 
-    reference_dir = _required_path(config, "reference_dir")
-    if not reference_dir.is_dir():
-        raise AtrexConfigError(f"reference_dir does not exist: {reference_dir}")
-    missing = [
-        filename
-        for filename in _REFERENCE_FILENAMES
-        if not (reference_dir / filename).is_file()
-    ]
-    if missing:
+    has_v2_selectors = (
+        config.get("collection") is not None or config.get("operator") is not None
+    )
+    if has_v2_selectors and config.get("reference_dir") is not None:
         raise AtrexConfigError(
-            "reference_dir is missing required file(s): " + ", ".join(missing)
+            "reference_dir cannot be combined with collection/operator"
         )
+    if has_v2_selectors:
+        collection = config.get("collection")
+        operator = config.get("operator")
+        if not isinstance(collection, str) or not collection.strip():
+            raise AtrexConfigError("collection must be a non-empty string")
+        if not isinstance(operator, str) or not operator.strip():
+            raise AtrexConfigError("operator must be a non-empty string")
+        data_dir = _optional_path(config, "data_dir")
+        try:
+            resolve_reference_bundle(
+                collection=collection,
+                operator=operator,
+                data_dir=data_dir,
+                require_files=True,
+            )
+        except (FileNotFoundError, ValueError) as error:
+            raise AtrexConfigError(str(error)) from error
+    else:
+        if config.get("data_dir") is not None:
+            raise AtrexConfigError(
+                "data_dir can only be used together with collection and operator"
+            )
+        reference_dir = _required_path(config, "reference_dir")
+        if not reference_dir.is_dir():
+            raise AtrexConfigError(f"reference_dir does not exist: {reference_dir}")
+        try:
+            bundle = resolve_reference_bundle(
+                reference_dir=reference_dir, require_files=False
+            )
+        except ValueError as error:
+            raise AtrexConfigError(f"reference_dir is invalid: {error}") from error
+        missing = [
+            filename
+            for filename, path in bundle.required_eval_files().items()
+            if not path.is_file()
+        ]
+        if (
+            bundle.is_v2
+            and bundle.collection_path is not None
+            and not bundle.collection_path.is_file()
+        ):
+            missing.append("collection.json")
+        if missing:
+            raise AtrexConfigError(
+                "reference_dir is missing required file(s): " + ", ".join(missing)
+            )
 
     output = _required_path(config, "output")
     if output.exists() and not output.is_dir():

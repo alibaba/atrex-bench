@@ -1,0 +1,15 @@
+{
+  "shapes": {
+    "0": {
+      "semantic_W_flops": {
+        "bf16": 32768
+      },
+      "semantic_Q_read_bytes": 32768,
+      "semantic_Q_write_bytes": 16384,
+      "SOL_time_ms": {
+        "H20": 1.2288e-05
+      },
+      "bottleneck": "memory"
+    }
+  }
+}

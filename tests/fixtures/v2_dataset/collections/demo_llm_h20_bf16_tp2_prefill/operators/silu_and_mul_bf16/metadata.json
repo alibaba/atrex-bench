@@ -1,0 +1,47 @@
+{
+  "schema_version": "atrex.collection_operator_metadata.v2",
+  "display_name": "SiLU and Mul (BF16)",
+  "description": "Fused SwiGLU gated activation (SiLU(gate) * up) in BF16.",
+  "operator_family": "activation",
+  "dtype": "bf16",
+  "tags": [
+    "bf16",
+    "activation",
+    "prefill"
+  ],
+  "origin": {
+    "framework": "vLLM",
+    "module": "vllm.model_executor.layers.activation",
+    "symbol": "SiluAndMul",
+    "version": "0.11.0"
+  },
+  "benchmark_contract": {
+    "mutates_inputs": [],
+    "defined_outputs": {}
+  },
+  "validation": {
+    "status": "run_eval_validated",
+    "correctness_scope": "all_outputs_and_readonly_inputs",
+    "evidence": [
+      "synthetic_v2_fixture"
+    ]
+  },
+  "scoring": {
+    "operator_weight": 0.55
+  },
+  "cases": {
+    "0": {
+      "current_case_sha256": "e26d62cd68af46fe74e749efa9429271c0861850acf5ee2e14a9ee19b34fa702",
+      "description": "tokens=32",
+      "dtype_compute": "bf16",
+      "frequency_weight": 1.0,
+      "production_performance": {
+        "H20": {
+          "performance_us": 15.0,
+          "framework": "vLLM",
+          "benchmark_mode": "eager"
+        }
+      }
+    }
+  }
+}

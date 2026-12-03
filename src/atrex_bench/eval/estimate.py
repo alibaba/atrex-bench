@@ -9,6 +9,7 @@ from typing import Any, Iterable
 
 import torch
 
+from atrex_bench.dataset.resolver import ResolvedReferenceBundle
 from atrex_bench.eval._runtime import (
     ModelInputs,
     ShapeSpec,
@@ -24,6 +25,7 @@ from atrex_bench.eval._runtime import (
     load_shape_init_inputs,
     load_shape_spec,
     resolve_input_module,
+    resolve_runtime_bundle,
     summarize_model_inputs,
     summarize_value,
     validate_reference_module,
@@ -132,18 +134,38 @@ def _load_estimate_module(
     device: str = "auto",
     *,
     shape_id: str = "0",
+    bundle: ResolvedReferenceBundle | None = None,
 ) -> LoadedEstimateModule:
     """Load a reference-style module and prepare one concrete forward invocation."""
     resolved_device = get_device(device)
-    module = import_module_from_path(module_path, "atrex_estimate_module")
+    resolved_bundle = resolve_runtime_bundle(module_path, bundle=bundle)
+    actual_module_path = (
+        module_path
+        if module_path.is_file()
+        else (resolved_bundle.reference_path if resolved_bundle is not None else module_path)
+    )
+    shapes_path = (
+        resolved_bundle.shapes_path
+        if resolved_bundle is not None
+        else module_path.parent / "shapes.json"
+    )
+    metadata_path = (
+        resolved_bundle.metadata_path
+        if resolved_bundle is not None
+        else module_path.parent / "metadata.json"
+    )
+    module = import_module_from_path(actual_module_path, "atrex_estimate_module")
     validate_reference_module(module)
     input_module = resolve_input_module(
-        module_path, module, module_prefix="atrex_estimate_input"
+        module_path,
+        module,
+        module_prefix="atrex_estimate_input",
+        bundle=resolved_bundle,
     )
 
     shape: ShapeSpec | None
-    if (module_path.parent / "shapes.json").is_file():
-        shape = load_shape_spec(module_path, shape_id)
+    if shapes_path.is_file():
+        shape = load_shape_spec(module_path, shape_id, bundle=resolved_bundle)
         init_inputs = load_shape_init_inputs(shape, resolved_device)
     else:
         shape = None
@@ -154,13 +176,15 @@ def _load_estimate_module(
         **model_init_inputs.kwargs,
     ).to(resolved_device).eval()
     if shape is not None:
-        call_inputs = load_shape_call_inputs(input_module, shape, resolved_device)
+        call_inputs = load_shape_call_inputs(
+            input_module, shape, resolved_device, metadata_path=metadata_path
+        )
     else:
         call_inputs = load_reference_inputs(input_module, resolved_device)
 
     return LoadedEstimateModule(
-        module_path=module_path,
-        operator_name=infer_operator_id(module_path),
+        module_path=actual_module_path,
+        operator_name=infer_operator_id(module_path, bundle=resolved_bundle),
         device=resolved_device,
         module=module,
         model=model,
@@ -184,6 +208,7 @@ def _estimate_w_theoretical(
     strict: bool,
     verbose: bool,
     shape_id: str = "0",
+    bundle: ResolvedReferenceBundle | None = None,
 ) -> EstimateResult:
     """Estimate the theoretical FLOP count from the semantic source module."""
     flop_result = estimate_theoretical_flops(
@@ -191,6 +216,7 @@ def _estimate_w_theoretical(
         device=device,
         strict=strict,
         shape_id=shape_id,
+        bundle=bundle,
     )
     precision: dict[str, object] = {
         "status": "exact" if flop_result.flops_complete else "partial",
@@ -233,9 +259,12 @@ def _estimate_q_semantic_lower_bound(
     device: str,
     verbose: bool,
     shape_id: str = "0",
+    bundle: ResolvedReferenceBundle | None = None,
 ) -> EstimateResult:
     """Estimate the semantic lower bound on bytes moved for one forward pass."""
-    loaded = _load_estimate_module(semantic_source_path, device=device, shape_id=shape_id)
+    loaded = _load_estimate_module(
+        semantic_source_path, device=device, shape_id=shape_id, bundle=bundle
+    )
     output = _run_forward(loaded)
 
     input_bytes, unique_input_tensors = _dedup_tensor_bytes(_iter_tensors(loaded.call_inputs))
@@ -297,9 +326,16 @@ def _estimate_q_profiled_impl_op_trace(
     strict: bool,
     verbose: bool,
     shape_id: str = "0",
+    bundle: ResolvedReferenceBundle | None = None,
 ) -> EstimateResult:
     """Estimate implementation-side bytes from the executed visible ATen op stream."""
-    target_dsl = infer_target_dsl(module_path)
+    resolved_bundle = resolve_runtime_bundle(module_path, bundle=bundle)
+    actual_module_path = (
+        module_path
+        if module_path.is_file()
+        else (resolved_bundle.reference_path if resolved_bundle is not None else module_path)
+    )
+    target_dsl = infer_target_dsl(actual_module_path)
     if target_dsl in {"triton", "gluon"}:
         error = (
             "Q_profiled_impl via op_trace_estimate is not reliable for opaque custom kernels "
@@ -309,7 +345,7 @@ def _estimate_q_profiled_impl_op_trace(
         return EstimateResult(
             passed=False,
             mode="Q_profiled_impl",
-            operator_name=infer_operator_id(module_path),
+            operator_name=infer_operator_id(module_path, bundle=resolved_bundle),
             module_path=str(module_path),
             device=str(get_device(device)),
             units="bytes",
@@ -326,6 +362,7 @@ def _estimate_q_profiled_impl_op_trace(
         device=device,
         strict=False,
         shape_id=shape_id,
+        bundle=resolved_bundle,
     )
     precision: dict[str, object] = {
         "status": "estimated",
@@ -389,12 +426,12 @@ def estimate(
     strict: bool = False,
     verbose: bool = False,
     shape_id: str = "0",
+    bundle: ResolvedReferenceBundle | None = None,
 ) -> EstimateResult:
     """Run one estimate mode against a reference-style module.
 
-    ``shape_id`` selects which entry from ``shapes.json`` (next to
-    ``module_path``) is used. Defaults to ``"0"`` for backward compatibility.
-    Per-operator refresh flows pass each shape id in turn.
+    ``shape_id`` selects which entry from ``shape_cases.json`` (V2) or
+    ``shapes.json`` (V1) is used. Defaults to ``"0"`` for backward compatibility.
     """
     if mode not in SUPPORTED_ESTIMATE_MODES:
         return EstimateResult(
@@ -408,6 +445,7 @@ def estimate(
         )
 
     semantic_source = semantic_source_path or module_path
+    resolved_bundle = resolve_runtime_bundle(semantic_source, bundle=bundle)
     try:
         if mode == "W_theoretical":
             return _estimate_w_theoretical(
@@ -417,6 +455,7 @@ def estimate(
                 strict=strict,
                 verbose=verbose,
                 shape_id=shape_id,
+                bundle=resolved_bundle,
             )
         if mode == "Q_semantic_lower_bound":
             return _estimate_q_semantic_lower_bound(
@@ -425,12 +464,13 @@ def estimate(
                 device=device,
                 verbose=verbose,
                 shape_id=shape_id,
+                bundle=resolved_bundle,
             )
         if profile_backend not in {"auto", "op_trace_estimate"}:
             return EstimateResult(
                 passed=False,
                 mode=mode,
-                operator_name=infer_operator_id(module_path),
+                operator_name=infer_operator_id(module_path, bundle=resolved_bundle),
                 module_path=str(module_path),
                 device=str(get_device(device)),
                 units="bytes",
@@ -449,12 +489,13 @@ def estimate(
             strict=strict,
             verbose=verbose,
             shape_id=shape_id,
+            bundle=resolved_bundle,
         )
     except Exception:
         return EstimateResult(
             passed=False,
             mode=mode,
-            operator_name=infer_operator_id(module_path),
+            operator_name=infer_operator_id(module_path, bundle=resolved_bundle),
             module_path=str(module_path),
             semantic_source_path=str(semantic_source),
             error=traceback.format_exc(),

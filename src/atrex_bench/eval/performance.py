@@ -12,6 +12,7 @@ from pathlib import Path
 import torch
 from torch.profiler import ProfilerActivity, profile, record_function, schedule
 
+from atrex_bench.dataset.resolver import ResolvedReferenceBundle
 from atrex_bench.eval._runtime import (
     ShapeSpec,
     clone_model_inputs,
@@ -26,6 +27,7 @@ from atrex_bench.eval._runtime import (
     load_shape_init_inputs,
     load_shape_spec,
     resolve_input_module,
+    resolve_runtime_bundle,
     seed_all_input_rngs,
     sync_device,
     validate_reference_module,
@@ -683,6 +685,7 @@ def benchmark_performance(
     rtol: float = 0.05,
     graph_min_cosine: float | None = None,
     graph_max_rel_l2: float | None = None,
+    bundle: ResolvedReferenceBundle | None = None,
 ) -> PerformanceShapeResult:
     """Benchmark the candidate module under one shape configuration."""
     if warmup_iters < 0:
@@ -725,8 +728,24 @@ def benchmark_performance(
                 benchmark_mode=benchmark_mode,
                 error="cuda_graph_replay requires a CUDA device",
             )
+        resolved_bundle = resolve_runtime_bundle(reference_path, bundle=bundle)
+        actual_reference_path = (
+            resolved_bundle.reference_path
+            if resolved_bundle is not None
+            else reference_path
+        )
+        shapes_path = (
+            resolved_bundle.shapes_path
+            if resolved_bundle is not None
+            else reference_path.parent / "shapes.json"
+        )
+        metadata_path = (
+            resolved_bundle.metadata_path
+            if resolved_bundle is not None
+            else reference_path.parent / "metadata.json"
+        )
         reference_module = import_module_from_path(
-            reference_path,
+            actual_reference_path,
             "atrex_performance_reference",
         )
         validate_reference_module(reference_module)
@@ -734,10 +753,11 @@ def benchmark_performance(
             reference_path,
             reference_module,
             module_prefix="atrex_performance_input",
+            bundle=resolved_bundle,
         )
         shape: ShapeSpec | None
-        if (reference_path.parent / "shapes.json").is_file():
-            shape = load_shape_spec(reference_path, shape_id)
+        if shapes_path.is_file():
+            shape = load_shape_spec(reference_path, shape_id, bundle=resolved_bundle)
             reference_init_inputs = load_shape_init_inputs(shape, resolved_device)
         else:
             shape = None
@@ -754,7 +774,9 @@ def benchmark_performance(
         perf_seed = deterministic_input_seed("performance", shape_id, 0)
         seed_all_input_rngs(perf_seed)
         if shape is not None:
-            inputs = load_shape_call_inputs(input_module, shape, resolved_device)
+            inputs = load_shape_call_inputs(
+                input_module, shape, resolved_device, metadata_path=metadata_path
+            )
         else:
             inputs = load_reference_inputs(input_module, resolved_device)
         artifact = {"seed": perf_seed, "format": "manual_seed"}
@@ -814,6 +836,7 @@ def benchmark_reference_torch_compile(
     device: str = "auto",
     artifact_path: Path | None = None,
     artifact_root: Path | None = None,
+    bundle: ResolvedReferenceBundle | None = None,
 ) -> PerformanceShapeResult:
     """Benchmark ``torch.compile(reference_model)`` under one shape configuration.
 
@@ -830,8 +853,24 @@ def benchmark_reference_torch_compile(
 
     try:
         resolved_device = get_device(device)
+        resolved_bundle = resolve_runtime_bundle(reference_path, bundle=bundle)
+        actual_reference_path = (
+            resolved_bundle.reference_path
+            if resolved_bundle is not None
+            else reference_path
+        )
+        shapes_path = (
+            resolved_bundle.shapes_path
+            if resolved_bundle is not None
+            else reference_path.parent / "shapes.json"
+        )
+        metadata_path = (
+            resolved_bundle.metadata_path
+            if resolved_bundle is not None
+            else reference_path.parent / "metadata.json"
+        )
         reference_module = import_module_from_path(
-            reference_path,
+            actual_reference_path,
             "atrex_torch_compile_reference",
         )
         validate_reference_module(reference_module)
@@ -839,10 +878,11 @@ def benchmark_reference_torch_compile(
             reference_path,
             reference_module,
             module_prefix="atrex_torch_compile_input",
+            bundle=resolved_bundle,
         )
         shape: ShapeSpec | None
-        if (reference_path.parent / "shapes.json").is_file():
-            shape = load_shape_spec(reference_path, shape_id)
+        if shapes_path.is_file():
+            shape = load_shape_spec(reference_path, shape_id, bundle=resolved_bundle)
             init_inputs = load_shape_init_inputs(shape, resolved_device)
         else:
             shape = None
@@ -857,7 +897,9 @@ def benchmark_reference_torch_compile(
         perf_seed = deterministic_input_seed("performance", shape_id, 0)
         seed_all_input_rngs(perf_seed)
         if shape is not None:
-            inputs = load_shape_call_inputs(input_module, shape, resolved_device)
+            inputs = load_shape_call_inputs(
+                input_module, shape, resolved_device, metadata_path=metadata_path
+            )
         else:
             inputs = load_reference_inputs(input_module, resolved_device)
 

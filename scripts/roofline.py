@@ -7,18 +7,24 @@ Two modes:
          --w-flops 8.8e12 --q-bytes 1.6e9 --dtype bf16 \
          --hardware configs/hardware/XPU-A.yaml
 
-  2) Per-operator — refresh roofline.json end-to-end:
+  2) Per-operator — refresh roofline.json end-to-end (V2 or legacy V1):
        python scripts/roofline.py \
-         --operator data/block_scaled_mm \
-         --hardware configs/hardware/XPU-A.yaml
+         --collection demo_llm_h20_bf16_tp2_prefill \
+         --operator rms_norm_bf16 \
+         --data-dir tests/fixtures/v2_dataset \
+         --hardware configs/hardware/H20.yaml
+
+     Legacy V1 flat operator directories (or direct V2 appearance paths) are
+     also supported via ``--operator <path>`` without ``--collection``.
 
      By default this is the *one-shot* flow: for every sid in
-     <op_dir>/shapes.json it runs estimate(W_theoretical) +
-     estimate(Q_semantic_lower_bound) against reference.py, writes
-     ``semantic_W_flops`` (per-dtype) / ``semantic_Q_read_bytes`` /
-     ``semantic_Q_write_bytes`` into roofline.json, then computes
-     ``SOL_time_ms[<hardware.name>]`` from those values. Failed shapes (OOM,
-     model load errors, …) get null W/Q and are reported on stderr.
+     ``shape_cases.json`` (V2) or ``shapes.json`` (V1) it runs
+     ``estimate(W_theoretical)`` + ``estimate(Q_semantic_lower_bound)`` against
+     ``reference.py``, writes ``semantic_W_flops`` (per-dtype) /
+     ``semantic_Q_read_bytes`` / ``semantic_Q_write_bytes`` into
+     ``roofline.json``, then computes ``SOL_time_ms[<hardware.name>]`` from
+     those values. Failed shapes (OOM, model load errors, …) get null W/Q and
+     are reported on stderr.
 
      Add ``--skip-wq`` to keep existing W/Q values and only recompute SOL
      (CPU-only path; useful when adding a new SKU yaml without re-estimating).
@@ -37,6 +43,10 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from atrex_bench.dataset.resolver import (
+    resolve_metadata_dtype,
+    resolve_reference_bundle,
+)
 from atrex_bench.eval.roofline import (
     DTYPE_PATHS,
     RooflineHardware,
@@ -268,22 +278,12 @@ def _ensure_sol_block_is_dict(shape_entry: dict[str, Any]) -> dict[str, Any]:
     return existing
 
 
-def _load_metadata_dtype(op_dir: Path) -> str | None:
-    """Read metadata.json[dtype] as the authoritative primary precision label.
-
-    Per SOL-ExecBench (Section 3.2 figure 2(d)): "primary compute precision,
-    defined as the dtype of the primary data tensors (not accumulation
-    buffers)". This is the dtype against whose hardware peak the SOL is
-    computed, regardless of what dtype the reference.py happened to dispatch
-    at runtime (reference may upcast to fp32 internally for accuracy; the
-    operator's nominal precision is what counts).
-
-    Returns the declared dtype string (e.g. ``"bf16"`` / ``"fp8_e4m3"`` /
-    ``"int32"``) or ``None`` when the file or field is missing — callers
-    should fall back to dispatch-detected dtype with a stderr warning in
-    that case so that operators added without metadata still produce
-    something usable.
-    """
+def _load_metadata_dtype(
+    op_dir: Path,
+    *,
+    shape_id: str | None = None,
+) -> str | None:
+    """Read primary compute dtype from V1 or V2 metadata.json."""
     meta_path = op_dir / "metadata.json"
     if not meta_path.exists():
         return None
@@ -291,8 +291,9 @@ def _load_metadata_dtype(op_dir: Path) -> str | None:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
-    dtype = meta.get("dtype") if isinstance(meta, dict) else None
-    return str(dtype) if isinstance(dtype, str) and dtype else None
+    if not isinstance(meta, dict):
+        return None
+    return resolve_metadata_dtype(meta, shape_id=shape_id)
 
 
 def _fp8_blockscale_fused_moe_wq(shape: dict[str, Any]) -> tuple[dict[str, int], int, int]:
@@ -474,7 +475,9 @@ def _chunk_gated_delta_rule_state_q(shape: dict[str, Any]) -> tuple[int, int]:
         raise ValueError("chunk_gated_delta_rule_state shape input_kwargs must be a mapping.")
     init_kwargs = shape.get("init_kwargs")
     if init_kwargs is not None and not isinstance(init_kwargs, dict):
-        raise ValueError("chunk_gated_delta_rule_state shape init_kwargs must be null or a mapping.")
+        raise ValueError(
+            "chunk_gated_delta_rule_state shape init_kwargs must be null or a mapping."
+        )
     init_kwargs = init_kwargs or {}
 
     def _positive_int(name: str, default: int | None = None) -> int:
@@ -521,11 +524,34 @@ def _chunk_gated_delta_rule_state_q(shape: dict[str, Any]) -> tuple[int, int]:
     return q_read, q_write
 
 
+_V2_DTYPE_SUFFIXES: tuple[str, ...] = (
+    "_fp8_e4m3",
+    "_fp8_e5m2",
+    "_nvfp4",
+    "_mxfp4",
+    "_bf16",
+    "_fp16",
+    "_fp32",
+    "_fp8",
+    "_int8",
+    "_int4",
+)
+
+
+def _canonical_override_op_name(op_name: str) -> str:
+    """Normalize a V2 dtype-suffixed operator ID to its canonical override key."""
+    for suffix in _V2_DTYPE_SUFFIXES:
+        if op_name.endswith(suffix) and len(op_name) > len(suffix):
+            return op_name[: -len(suffix)]
+    return op_name
+
+
 def _operator_static_wq_override(
     op_name: str,
     shape: dict[str, Any],
 ) -> tuple[dict[str, int], int, int] | None:
-    if op_name == "fp8_blockscale_fused_moe":
+    canonical = _canonical_override_op_name(op_name)
+    if canonical == "fp8_blockscale_fused_moe":
         return _fp8_blockscale_fused_moe_wq(shape)
     return None
 
@@ -534,9 +560,10 @@ def _operator_static_q_override(
     op_name: str,
     shape: dict[str, Any],
 ) -> tuple[int, int] | None:
-    if op_name == "fused_moe":
+    canonical = _canonical_override_op_name(op_name)
+    if canonical == "fused_moe":
         return _fused_moe_q(shape)
-    if op_name == "chunk_gated_delta_rule_state":
+    if canonical == "chunk_gated_delta_rule_state":
         return _chunk_gated_delta_rule_state_q(shape)
     return None
 
@@ -562,11 +589,12 @@ def _refresh_wq_from_reference(
     """
     from atrex_bench.eval.estimate import estimate
 
-    reference = op_dir / "reference.py"
-    shapes_json = op_dir / "shapes.json"
+    bundle = resolve_reference_bundle(reference_dir=op_dir, require_files=False)
+    reference = bundle.reference_path
+    shapes_json = bundle.shapes_path
     if not reference.is_file() or not shapes_json.is_file():
         raise FileNotFoundError(
-            f"{op_dir}: reference.py and shapes.json are required for "
+            f"{op_dir}: {reference.name} and {shapes_json.name} are required for "
             "automatic W/Q estimation. Either add them or pass --skip-wq."
         )
 
@@ -581,7 +609,7 @@ def _refresh_wq_from_reference(
         unknown = [s for s in selected_shape_ids if s not in sj]
         if unknown:
             raise ValueError(
-                f"--shape-ids references sids not in shapes.json: {unknown}"
+                f"--shape-ids references sids not in {shapes_json.name}: {unknown}"
             )
         sids = list(selected_shape_ids)
 
@@ -590,34 +618,36 @@ def _refresh_wq_from_reference(
         for orphan in [s for s in shapes_block if s not in sj]:
             del shapes_block[orphan]
 
-    metadata_dtype = _load_metadata_dtype(op_dir)
-    if metadata_dtype is None:
+    metadata_dtype_default = _load_metadata_dtype(op_dir)
+    if metadata_dtype_default is None:
         print(
-            f"[refresh-wq][WARN] {op_dir.name}: metadata.json[dtype] missing; "
+            f"[refresh-wq][WARN] {bundle.display_id}: metadata.json dtype missing; "
             "falling back to dispatch-detected dtype (may misclassify reference "
             "implementations that upcast for accuracy).",
             file=sys.stderr,
         )
 
+    module_target = bundle.reference_dir if bundle.is_v2 else reference
     refreshed: list[str] = []
     failed: list[str] = []
     for idx, sid in enumerate(sids, 1):
         print(
-            f"[refresh-wq] [{idx}/{len(sids)}] {op_dir.name} sid={sid} ...",
+            f"[refresh-wq] [{idx}/{len(sids)}] {bundle.display_id} sid={sid} ...",
             file=sys.stderr,
         )
         entry = shapes_block.setdefault(sid, {})
         try:
-            static_wq = _operator_static_wq_override(op_dir.name, sj[sid])
-            static_q = _operator_static_q_override(op_dir.name, sj[sid])
+            static_wq = _operator_static_wq_override(bundle.operator_id, sj[sid])
+            static_q = _operator_static_q_override(bundle.operator_id, sj[sid])
             if static_wq is not None:
                 semantic_w_flops, q_read, q_write = static_wq
             else:
                 w_res = estimate(
                     mode="W_theoretical",
-                    module_path=reference,
+                    module_path=module_target,
                     shape_id=sid,
                     device=device,
+                    bundle=bundle if bundle.is_v2 else None,
                 )
                 if not w_res.passed:
                     raise RuntimeError(
@@ -629,9 +659,10 @@ def _refresh_wq_from_reference(
                 else:
                     q_res = estimate(
                         mode="Q_semantic_lower_bound",
-                        module_path=reference,
+                        module_path=module_target,
                         shape_id=sid,
                         device=device,
+                        bundle=bundle if bundle.is_v2 else None,
                     )
                     if not q_res.passed:
                         raise RuntimeError(
@@ -650,15 +681,18 @@ def _refresh_wq_from_reference(
                     )
 
                 # W bucket key resolution (per SOL-ExecBench primary-precision rule):
-                #   1. metadata.json[dtype] if present — authoritative
+                #   1. metadata.json dtype (per-case dtype_compute in V2, top-level dtype in V1)
                 #   2. dispatch-detected primary dtype as fallback
-                #   3. integer dtypes → empty W bucket (compute leg skipped, SOL = Q/B_peak)
+                #   3. integer dtypes -> empty W bucket (compute leg skipped, SOL = Q/B_peak)
                 total_flops = int(w_res.value or 0)
-                if metadata_dtype is not None:
-                    if metadata_dtype in _INTEGER_DTYPES:
+                shape_dtype = _load_metadata_dtype(op_dir, shape_id=sid) or metadata_dtype_default
+                if shape_dtype is not None and (shape_dtype == "mixed" or "+" in shape_dtype):
+                    shape_dtype = None
+                if shape_dtype is not None:
+                    if shape_dtype in _INTEGER_DTYPES:
                         semantic_w_flops = {}
                     else:
-                        semantic_w_flops = {metadata_dtype: total_flops}
+                        semantic_w_flops = {shape_dtype: total_flops}
                 else:
                     dispatch_buckets = (
                         w_res.components.get("flops_by_dtype")
@@ -821,10 +855,29 @@ def _format_text_per_op(
 
 
 def _run_per_operator(args: argparse.Namespace) -> int:
-    op_dir = Path(args.operator)
+    if getattr(args, "collection", None) is not None:
+        bundle = resolve_reference_bundle(
+            collection=args.collection,
+            operator=args.operator,
+            data_dir=args.data_dir,
+            require_files=False,
+        )
+        op_dir = bundle.reference_dir
+    else:
+        op_dir = Path(args.operator)
+        bundle = resolve_reference_bundle(reference_dir=op_dir, require_files=False)
     if not op_dir.is_dir():
-        raise FileNotFoundError(f"Operator directory not found: {op_dir}")
+        hint = (
+            " (for a V2 dataset operator ID, also pass --collection <collection_id>)"
+            if getattr(args, "collection", None) is None
+            and "/" not in str(args.operator)
+            and "\\" not in str(args.operator)
+            else ""
+        )
+        raise FileNotFoundError(f"Operator directory not found: {op_dir}{hint}")
     roofline_path = op_dir / "roofline.json"
+    if bundle.is_v2 and roofline_path.is_symlink():
+        raise ValueError(f"Refusing symlinked roofline file: {roofline_path}")
     raw = _load_roofline_json(roofline_path)
 
     hw_path = Path(args.hardware)
@@ -1060,11 +1113,26 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # Per-operator mode
     parser.add_argument(
+        "--collection",
+        default=None,
+        help=(
+            "Per-operator mode (V2): collection ID under --data-dir. "
+            "Use together with --operator <operator_id>."
+        ),
+    )
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help="Dataset root directory for --collection/--operator (default: data).",
+    )
+    parser.add_argument(
         "--operator",
         default=None,
         help=(
-            "Per-operator mode: path to an operator directory containing "
-            "roofline.json. Mutually exclusive with --w-flops/--q-bytes."
+            "Per-operator mode: path to a V2 collection appearance or V1 operator "
+            "directory containing roofline.json, OR an operator ID when paired with "
+            "--collection. Mutually exclusive with --w-flops/--q-bytes."
         ),
     )
     parser.add_argument(
@@ -1120,16 +1188,20 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     standalone = args.w_flops is not None or args.q_bytes is not None
-    per_op = args.operator is not None
+    per_op = args.operator is not None or args.collection is not None
 
     if standalone and per_op:
         parser.error(
-            "--operator cannot be combined with --w-flops/--q-bytes; pick one mode."
+            "--operator/--collection cannot be combined with --w-flops/--q-bytes; pick one mode."
         )
+    if args.collection is not None and not args.operator:
+        parser.error("--collection requires --operator <operator_id>.")
+    if args.data_dir is not None and args.collection is None:
+        parser.error("--data-dir can only be used together with --collection and --operator.")
     if not standalone and not per_op:
         parser.error(
-            "must pass either --operator <dir> (per-operator) or "
-            "--w-flops/--q-bytes/--dtype (standalone)."
+            "must pass either --operator <dir> (or --collection <cid> --operator <op>) "
+            "or --w-flops/--q-bytes/--dtype (standalone)."
         )
 
     if standalone:

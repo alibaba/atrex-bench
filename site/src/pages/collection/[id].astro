@@ -1,0 +1,152 @@
+---
+import Layout from '../../layouts/Layout.astro';
+import operatorData from '../../data/operators.json';
+
+export function getStaticPaths() {
+  const { collections = [] } = operatorData as any;
+  return collections.map((col: any) => ({
+    params: { id: col.id },
+    props: { col },
+  }));
+}
+
+const { col } = Astro.props as { col: any };
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+
+function dtypeBadge(dtype: string) {
+  if (dtype === 'bf16') return 'badge-bf16';
+  if (dtype === 'fp16') return 'badge-fp16';
+  if (dtype?.startsWith('fp8')) return 'badge-fp8';
+  if (dtype === 'fp32') return 'badge-fp32';
+  return 'badge-int32';
+}
+
+function fmtTime(us: number | null | undefined): string {
+  if (us == null) return '—';
+  return us >= 1000 ? (us / 1000).toFixed(2) + ' ms' : us.toFixed(2) + ' us';
+}
+
+function fmtS(sol: number | null | undefined, prod: number | null | undefined): string {
+  if (sol == null || prod == null || prod <= 0) return '—';
+  return ((sol / prod) * 100).toFixed(1) + '%';
+}
+
+const p = col.parallelism || {};
+const parallelismSummary = ['tp', 'pp', 'ep', 'dp', 'cp']
+  .filter((k) => typeof p[k] === 'number')
+  .map((k) => `${k.toUpperCase()}=${p[k]}`)
+  .join(', ') || '—';
+const coverageLabel = typeof col.coverage?.captured_kernel_time_ratio === 'number'
+  ? `${(col.coverage.captured_kernel_time_ratio * 100).toFixed(1)}%`
+  : (col.coverage?.scope || '—');
+const modelName = col.model?.id || col.model?.name || '—';
+const modelSub = [
+  col.model?.runtime_dtype,
+  col.model?.weight_quantization || col.model?.quantization,
+  col.model?.family,
+].filter(Boolean).join(' · ');
+const runtimeLabel = [
+  col.runtime?.framework || col.runtime?.engine || '—',
+  col.runtime?.version || col.runtime?.engine_version || '',
+].filter(Boolean).join(' ');
+---
+
+<Layout title={`${col.display_name} — Atrex-Bench`}>
+  <div class="page-container pt-10 pb-20">
+    <nav class="mb-8">
+      <a href={`${base}/data`} class="text-gray-500 hover:text-white text-sm transition-colors">
+        &larr; Collections &amp; Data
+      </a>
+    </nav>
+
+    <div class="mb-8">
+      <div class="flex flex-wrap items-center gap-3 mb-2">
+        <h1 class="page-title">{col.display_name}</h1>
+        <span class="badge bg-brand-900/40 text-brand-300 border-brand-800 text-xs font-mono">
+          {col.stage}
+        </span>
+      </div>
+      <code class="text-xs text-gray-500 font-mono">{col.id}</code>
+      {col.description && <p class="text-gray-400 text-sm mt-3 max-w-3xl">{col.description}</p>}
+    </div>
+
+    <!-- Deployment metadata cards -->
+    <div class="grid sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-10">
+      <div class="card">
+        <div class="text-xs text-gray-500 mb-1">Model</div>
+        <div class="text-sm text-white font-mono truncate" title={modelName}>{modelName}</div>
+        <div class="text-xs text-gray-400 mt-1">{modelSub || '—'}</div>
+      </div>
+      <div class="card">
+        <div class="text-xs text-gray-500 mb-1">Hardware Profile</div>
+        <div class="text-sm text-brand-300 font-mono">{col.hardware_profile_id || '—'}</div>
+        <div class="text-xs text-gray-400 mt-1">Mode: {col.serving_mode || '—'}</div>
+      </div>
+      <div class="card">
+        <div class="text-xs text-gray-500 mb-1">Parallelism &amp; Runtime</div>
+        <div class="text-sm text-white font-mono">{parallelismSummary}</div>
+        <div class="text-xs text-gray-400 mt-1">{runtimeLabel}</div>
+      </div>
+      <div class="card">
+        <div class="text-xs text-gray-500 mb-1">Workload Coverage</div>
+        <div class="text-sm text-white font-mono truncate" title={coverageLabel}>{coverageLabel}</div>
+        <div class="text-xs text-gray-400 mt-1">
+          {col.operator_count} operators · {col.shape_count} shapes
+        </div>
+      </div>
+    </div>
+
+    <!-- Operators table -->
+    <h2 class="section-heading">Operators in This Collection</h2>
+    <div class="card overflow-hidden p-0">
+      <div class="overflow-x-auto">
+        <table class="w-full text-xs">
+          <thead>
+            <tr class="border-b border-gray-800 bg-gray-900/50">
+              <th class="text-left py-2.5 px-3 text-gray-400 font-medium">Operator</th>
+              <th class="text-left py-2.5 px-3 text-gray-400 font-medium">Family</th>
+              <th class="text-left py-2.5 px-3 text-gray-400 font-medium">dtype</th>
+              <th class="text-left py-2.5 px-3 text-gray-400 font-medium hidden md:table-cell">Engine Entrypoint</th>
+              <th class="text-right py-2.5 px-3 text-gray-400 font-medium">Shapes</th>
+              <th class="text-right py-2.5 px-3 text-gray-400 font-medium hidden sm:table-cell">T<sub>SOL</sub></th>
+              <th class="text-right py-2.5 px-3 text-gray-400 font-medium hidden sm:table-cell">T<sub>Prod</sub></th>
+              <th class="text-right py-2.5 px-3 text-gray-400 font-medium hidden lg:table-cell">S</th>
+              <th class="text-right py-2.5 px-3 text-gray-400 font-medium">Weight</th>
+            </tr>
+          </thead>
+          <tbody>
+            {(col.operators || []).map((op: any) => (
+              <tr class="border-b border-gray-800/30 hover:bg-gray-800/30 transition-colors">
+                <td class="py-2.5 px-3">
+                  <a href={`${base}/operator/${op.operator_id}`} class="hover:underline">
+                    <code class="text-white font-mono">{op.operator_id}</code>
+                  </a>
+                </td>
+                <td class="py-2.5 px-3 text-gray-400">{op.operator_family || '—'}</td>
+                <td class="py-2.5 px-3">
+                  <span class={`badge ${dtypeBadge(op.dtype)}`}>{op.dtype}</span>
+                </td>
+                <td class="py-2.5 px-3 text-gray-400 font-mono hidden md:table-cell">
+                  {op.entrypoint || op.framework || '—'}
+                </td>
+                <td class="py-2.5 px-3 text-right text-gray-300 font-mono">{op.shape_count}</td>
+                <td class="py-2.5 px-3 text-right text-gray-300 font-mono hidden sm:table-cell">
+                  {fmtTime(op.median_sol_us)}
+                </td>
+                <td class="py-2.5 px-3 text-right text-brand-300 font-mono hidden sm:table-cell">
+                  {fmtTime(op.median_tprod_us)}
+                </td>
+                <td class="py-2.5 px-3 text-right text-gray-300 font-mono hidden lg:table-cell">
+                  {fmtS(op.median_sol_us, op.median_tprod_us)}
+                </td>
+                <td class="py-2.5 px-3 text-right font-mono text-white">
+                  {((op.weight || 0) * 100).toFixed(1)}%
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</Layout>

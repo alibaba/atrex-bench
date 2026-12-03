@@ -7,6 +7,7 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
+from atrex_bench.dataset.resolver import resolve_reference_bundle
 from atrex_bench.eval.estimate import SUPPORTED_ESTIMATE_MODES, estimate
 from atrex_bench.utils import save_json
 
@@ -25,8 +26,29 @@ def main() -> int:
     parser.add_argument(
         "--module",
         type=Path,
-        required=True,
-        help="Path to the module under evaluation (reference.py or modelnew.py).",
+        default=None,
+        help=(
+            "Path to the module under evaluation (reference.py, modelnew.py, "
+            "or a V2 collection appearance directory)."
+        ),
+    )
+    parser.add_argument(
+        "--collection",
+        type=str,
+        default=None,
+        help="V2 collection ID (use together with --operator instead of --module).",
+    )
+    parser.add_argument(
+        "--operator",
+        type=str,
+        default=None,
+        help="V2 operator ID (use together with --collection instead of --module).",
+    )
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help="Dataset root directory for --collection/--operator (default: data).",
     )
     parser.add_argument(
         "--semantic-source",
@@ -65,22 +87,43 @@ def main() -> int:
         type=str,
         default="0",
         help=(
-            "Which shape from shapes.json (next to --module) to use. Defaults "
-            "to '0' for backward compatibility. Used by per-operator roofline "
-            "refresh flows when looping over every sid."
+            "Which shape from shape_cases.json (V2) or shapes.json (V1) to use. "
+            "Defaults to '0'."
         ),
     )
     args = parser.parse_args()
 
+    bundle = None
+    if args.collection is not None or args.operator is not None:
+        if args.module is not None:
+            parser.error("--module cannot be combined with --collection/--operator")
+        try:
+            bundle = resolve_reference_bundle(
+                collection=args.collection,
+                operator=args.operator,
+                data_dir=args.data_dir,
+                require_files=True,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            parser.error(str(exc))
+        module_path = bundle.reference_dir
+    elif args.module is not None:
+        if args.data_dir is not None:
+            parser.error("--data-dir can only be used together with --collection and --operator")
+        module_path = args.module
+    else:
+        parser.error("Either --module or (--collection and --operator) is required")
+
     result = estimate(
         mode=args.mode,
-        module_path=args.module,
+        module_path=module_path,
         semantic_source_path=args.semantic_source,
         device=args.device,
         profile_backend=args.profile_backend,
         strict=args.strict,
         verbose=args.verbose,
         shape_id=args.shape_id,
+        bundle=bundle,
     )
     payload = asdict(result)
     if args.output is not None:
