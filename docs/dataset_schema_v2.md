@@ -12,14 +12,13 @@ V2 separates reusable **Operator** semantics from deployment-scoped **Collection
 data/
 ├── operators/
 │   └── <operator_id>/
-│       ├── reference.py        # Shared PyTorch Model(nn.Module)
-│       └── input.py            # Optional shared _make_inputs(**kwargs) fallback
+│       └── reference.py        # Shared PyTorch Model(nn.Module)
 └── collections/
     └── <collection_id>/
         ├── collection.json     # Deployment manifest
         └── operators/
             └── <operator_id>/
-                ├── input.py          # Collection-specific _make_inputs (or shared fallback)
+                ├── input.py          # Collection-scoped _make_inputs(**kwargs)
                 ├── shape_range.json  # Agent-visible shape domain & cross-field invariants
                 ├── shape_cases.json  # Hidden concrete evaluation shapes
                 ├── metadata.json     # Weight, sanitized engine origin, T_Prod, contracts
@@ -41,8 +40,8 @@ data/
 - Pure PyTorch semantics only — no third-party kernel library calls, no `__main__`, no upstream provenance comments, no internal URLs or paths.
 - Single-tensor or `dict[str, Tensor]` return contract; if mutating inputs in place, declare mutated parameter names in `metadata.json -> benchmark_contract.mutates_inputs`.
 
-### 3.2 `input.py` (Agent-Visible)
-- Lives in `collections/<cid>/operators/<op>/input.py`; if absent there, the resolver automatically falls back to `data/operators/<op>/input.py`.
+### 3.2 `collections/<cid>/operators/<op>/input.py` (Agent-Visible)
+- Required in every collection operator appearance (`data/operators/<op>/` contains `reference.py` only, keeping input construction strictly co-located with its collection's `shape_range.json` and `shape_cases.json`).
 - Must define `def _make_inputs(**input_kwargs) -> dict[str, Tensor]` whose returned keys satisfy `Model.forward`'s required parameters and remain a subset of `Model.forward`'s parameters (unless `forward` accepts `**kwargs`).
 - Must not hardcode global RNG seeds; the evaluator seeds deterministically via `sha256(stage|shape_id|case_index)`.
 
@@ -120,7 +119,7 @@ atrex-validate-dataset --data-dir tests/fixtures/v2_dataset
 
 Checks performed:
 1. Directory structure (rejecting stray files under `operators/`, `collections/`, or `collections/<cid>/operators/`) and ID regexes (`operator_id`, `collection_id`, `shape_id`).
-2. Required files, shared `reference.py` / `input.py` resolution, and zero unused shared operators.
+2. Required files (`operators/<op>/reference.py` only, collection-scoped `input.py` + JSON files) and zero unused shared operators.
 3. Strict schema conformance for `collection.json`, `shape_range.json`, `shape_cases.json`, `metadata.json`, and `roofline.json`.
 4. Exact shape ID alignment across `shape_cases.json`, `metadata.json.cases`, and `roofline.json.shapes`, plus duplicate case rejection.
 5. Every `shape_cases.json` entry satisfies `shape_range.json` ranges/sets and bounded AST `cross_field_invariants`.

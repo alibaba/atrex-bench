@@ -15,8 +15,7 @@ import { siteConfig } from '../config';
       <pre class="text-sm text-gray-400 font-mono leading-relaxed"><code>data/
 ├── operators/
 │   └── &lt;operator_id&gt;/
-│       ├── reference.py       <span class="text-brand-400"># shared PyTorch semantics: class Model(nn.Module)</span>
-│       └── input.py           <span class="text-gray-500"># optional shared fallback for _make_inputs(**kwargs)</span>
+│       └── reference.py       <span class="text-brand-400"># shared PyTorch semantics: class Model(nn.Module)</span>
 └── collections/
     └── &lt;collection_id&gt;/
         ├── collection.json    <span class="text-amber-400"># model, stage, hardware, parallelism, traffic (hidden)</span>
@@ -50,7 +49,7 @@ import { siteConfig } from '../config';
             </tr>
             <tr class="border-b border-gray-800/30">
               <td class="py-3 px-4 font-mono text-xs text-white">.../input.py</td>
-              <td class="py-3 px-4 text-sm">Input constructor (<code class="text-xs">_make_inputs(**kwargs)</code>, collection-local or shared fallback)</td>
+              <td class="py-3 px-4 text-sm">Collection-scoped input constructor (<code class="text-xs">_make_inputs(**kwargs)</code>)</td>
               <td class="py-3 px-4 text-center text-green-400">&#x2713;</td>
               <td class="py-3 px-4 text-center text-green-400">&#x2713;</td>
             </tr>

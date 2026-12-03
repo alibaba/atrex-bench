@@ -2,8 +2,8 @@
 
 `data/` organizes benchmarks into two decoupled layers so shared operator semantics can be reused cleanly across different deployment workloads without conflating unrelated shapes:
 
-1. **`data/operators/<operator_id>/`** — reusable PyTorch computation definitions (`reference.py` and optional shared `input.py`).
-2. **`data/collections/<collection_id>/`** — deployment-scoped workloads (model × stage × hardware × parallelism) holding per-operator input builders, agent-visible shape domains (`shape_range.json`), hidden evaluation shapes (`shape_cases.json`), metadata, and roofline bounds.
+1. **`data/operators/<operator_id>/`** — reusable PyTorch computation definitions (`reference.py`).
+2. **`data/collections/<collection_id>/`** — deployment-scoped workloads (model × stage × hardware × parallelism) holding per-operator input builders (`input.py`), agent-visible shape domains (`shape_range.json`), hidden evaluation shapes (`shape_cases.json`), metadata, and roofline bounds.
 
 See [`docs/dataset_schema_v2.md`](../docs/dataset_schema_v2.md) for the complete specification and [`schemas/`](../schemas/) for the Draft 2020-12 JSON Schemas.
 
@@ -14,14 +14,13 @@ data/
 ├── README.md
 ├── operators/
 │   └── <operator_id>/
-│       ├── reference.py        # Shared PyTorch semantics: class Model(nn.Module)
-│       └── input.py            # Optional shared fallback for _make_inputs(**kwargs)
+│       └── reference.py        # Shared PyTorch semantics: class Model(nn.Module)
 └── collections/
     └── <collection_id>/
         ├── collection.json     # Model, stage, hardware_profile_id, parallelism, traffic
         └── operators/
             └── <operator_id>/
-                ├── input.py          # _make_inputs(**kwargs) -> dict[str, Tensor] (or falls back to shared)
+                ├── input.py          # _make_inputs(**kwargs) -> dict[str, Tensor]
                 ├── shape_range.json  # Agent-visible parameter ranges & cross_field_invariants
                 ├── shape_cases.json  # Concrete evaluation shapes (HIDDEN from generation agents)
                 ├── metadata.json     # Weight, sanitized engine origin, T_Prod, benchmark_contract

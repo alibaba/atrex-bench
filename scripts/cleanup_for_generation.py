@@ -8,7 +8,7 @@ Run it once, right after cloning, before generating:
     python scripts/run_generate.py --collection <cid> --operator <op> --backend triton
 
 It keeps only what the agent needs to turn a reference into a kernel:
-  * V2 layout: ``data/operators/<op>/{reference.py,input.py}`` and
+  * V2 layout: ``data/operators/<op>/reference.py`` and
     ``data/collections/<cid>/operators/<op>/{input.py,shape_range.json}``
   * Legacy V1 layout: ``data/<op>/{reference.py,input.py,shapes.json}``
   * ``prompt/`` templates and the minimal generation runner
@@ -44,7 +44,7 @@ KEEP_FILES = {
     "src/atrex_bench/utils.py",
 }
 KEEP_V1_OP_FILES = {"reference.py", "input.py", "shapes.json"}
-KEEP_V2_SHARED_OP_FILES = {"reference.py", "input.py"}
+KEEP_V2_SHARED_OP_FILES = {"reference.py"}
 KEEP_V2_APPEARANCE_FILES = {"input.py", "shape_range.json"}
 
 
@@ -57,7 +57,7 @@ def is_kept(rel: Path) -> bool:
         return True
     if not parts or parts[0] != "data":
         return False
-    # V2 shared operator definitions: data/operators/<op>/{reference.py,input.py}
+    # V2 shared operator definitions: data/operators/<op>/reference.py
     if len(parts) == 4 and parts[1] == "operators" and parts[3] in KEEP_V2_SHARED_OP_FILES:
         return True
     # V2 collection appearances: data/collections/<cid>/operators/<op>/{input.py,shape_range.json}

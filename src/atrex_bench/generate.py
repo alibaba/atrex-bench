@@ -487,7 +487,7 @@ def stage_generation_access(
     Always-staged inputs:
         * the prompt template (and sibling ``constraints.md``)
         * In V2 (Operator + Collection): ONLY ``reference.py`` (from shared
-          ``data/operators/<op>/``), ``input.py`` (local or shared fallback),
+          ``data/operators/<op>/``), ``input.py`` (from the collection appearance),
           and ``shape_range.json``. ``shape_cases.json``, ``metadata.json``,
           ``roofline.json``, ``collection.json``, and ``solution.py`` are
           strictly withheld.

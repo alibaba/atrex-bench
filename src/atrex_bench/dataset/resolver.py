@@ -18,8 +18,7 @@ class ResolvedReferenceBundle:
     In V2 layout:
       * ``reference_dir`` is ``data/collections/<collection_id>/operators/<operator_id>``
       * ``reference_path`` is ``data/operators/<operator_id>/reference.py``
-      * ``input_path`` is collection-local ``input.py``
-        (fallback: shared ``operators/<op>/input.py``)
+      * ``input_path`` is ``data/collections/<collection_id>/operators/<operator_id>/input.py``
       * ``shapes_path`` is ``shape_cases.json`` (hidden from generation-stage agents)
       * ``shape_range_path`` is ``shape_range.json`` (visible to generation-stage agents)
 
@@ -142,16 +141,6 @@ def detect_dataset_layout(data_root: Path) -> DatasetLayout:
     return "v1"
 
 
-def _resolve_v2_input_path(appearance_dir: Path, shared_operator_dir: Path) -> Path:
-    local_input = appearance_dir / "input.py"
-    if local_input.is_file():
-        return local_input
-    shared_input = shared_operator_dir / "input.py"
-    if shared_input.is_file():
-        return shared_input
-    return local_input
-
-
 def resolve_reference_bundle(
     *,
     reference_dir: Path | None = None,
@@ -199,7 +188,7 @@ def resolve_reference_bundle(
             reference_dir=appearance_dir,
             data_root=root,
             reference_path=shared_op_dir / "reference.py",
-            input_path=_resolve_v2_input_path(appearance_dir, shared_op_dir),
+            input_path=appearance_dir / "input.py",
             shapes_path=appearance_dir / "shape_cases.json",
             shape_range_path=appearance_dir / "shape_range.json",
             metadata_path=appearance_dir / "metadata.json",
@@ -233,7 +222,7 @@ def resolve_reference_bundle(
                 reference_dir=resolved,
                 data_root=data_root,
                 reference_path=shared_op_dir / "reference.py",
-                input_path=_resolve_v2_input_path(resolved, shared_op_dir),
+                input_path=resolved / "input.py",
                 shapes_path=resolved / "shape_cases.json",
                 shape_range_path=resolved / "shape_range.json",
                 metadata_path=resolved / "metadata.json",

@@ -43,7 +43,7 @@ start an evaluation, the subprocess fails abnormally, or the result artifacts ar
 For V2 targets:
 - Artifact directories use `<output>/<timestamp>/<collection>__<operator>/` to avoid collisions when the same shared operator is evaluated across multiple collections.
 - `eval_result.json["kernel"]` includes `"collection"`, `"operator"`, `"id": "<collection>/<operator>"`, `"name": "<operator>"`, and `"dtype"` (resolved from `metadata.json` `cases[*].dtype_compute` with fallback to top-level `dtype`).
-- `shape_selection.source_hashes` hashes `reference.py` (from `data/operators/<op>/`), `input.py` (collection-local or shared fallback), `shape_cases.json`, `metadata.json`, and `collection.json`.
+- `shape_selection.source_hashes` hashes `reference.py` (from `data/operators/<op>/`), `input.py` (from the collection appearance), `shape_cases.json`, `metadata.json`, and `collection.json`.
 - Ray Data distribution (`distribution="ray_data"`) automatically snapshots the required V2 mini-tree (`operators/<op>/`, `collections/<cid>/collection.json`, and `collections/<cid>/operators/<op>/`) to workers.
 
 The candidate file must expose `class Model`.

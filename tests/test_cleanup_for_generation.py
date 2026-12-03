@@ -31,7 +31,6 @@ KEEP_PATHS = [
     "data/fused_moe/shapes.json",
     # V2 Operator + Collection visible surface
     "data/operators/rms_norm_bf16/reference.py",
-    "data/operators/rms_norm_bf16/input.py",
     "data/collections/demo_prefill/operators/rms_norm_bf16/input.py",
     "data/collections/demo_prefill/operators/rms_norm_bf16/shape_range.json",
 ]
@@ -41,7 +40,9 @@ DELETE_PATHS = [
     "data/fused_moe/roofline.json",
     "data/README.md",
     "data/operator_importance.json",
-    # V2 hidden / non-agent-visible files (shape_cases.json & collection.json must be deleted)
+    # V2 hidden / non-agent-visible files (shape_cases.json & collection.json must be deleted;
+    # data/operators/<op>/ only keeps reference.py)
+    "data/operators/rms_norm_bf16/input.py",
     "data/collections/demo_prefill/collection.json",
     "data/collections/demo_prefill/operators/rms_norm_bf16/shape_cases.json",
     "data/collections/demo_prefill/operators/rms_norm_bf16/metadata.json",

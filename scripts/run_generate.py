@@ -227,7 +227,7 @@ def _collect_items(
 
     For V2 targets, ``reference_target`` is the collection appearance directory
     ``<data_dir>/collections/<cid>/operators/<op_id>`` so generation staging
-    picks up shared ``reference.py``, local/shared ``input.py``, and
+    picks up shared ``reference.py``, collection-local ``input.py``, and
     ``shape_range.json`` while withholding ``shape_cases.json``.
     For legacy V1 targets, ``reference_target`` is ``<op_dir>/reference.py``.
     """

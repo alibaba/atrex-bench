@@ -142,12 +142,11 @@ def _snapshot_sources(config):
         )
         paths["reference_dir"] = appearance_dest
         python_dirs.extend([appearance_dest, shared_dest])
-        for name in ("reference.py", "input.py"):
-            source = shared_op_dir / name
-            if source.is_symlink():
-                raise ValueError(f"Refusing to snapshot symlink: {source}")
-            if source.is_file():
-                add(source, f"{shared_dest}/{name}", expected_root=ref_bundle.data_root)
+        shared_ref = shared_op_dir / "reference.py"
+        if shared_ref.is_symlink():
+            raise ValueError(f"Refusing to snapshot symlink: {shared_ref}")
+        if shared_ref.is_file():
+            add(shared_ref, f"{shared_dest}/reference.py", expected_root=ref_bundle.data_root)
         if ref_bundle.collection_path is not None and ref_bundle.collection_path.is_file():
             add(
                 ref_bundle.collection_path,

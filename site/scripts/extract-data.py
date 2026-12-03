@@ -354,7 +354,6 @@ def _extract_v2(
             if not ref_path.is_file():
                 continue
             safe_op_id = _safe_id(op_dir.name, "operator_id")
-            shared_input_path = op_dir / "input.py"
             shared_ops_map[safe_op_id] = {
                 "id": safe_op_id,
                 "name": safe_op_id,
@@ -370,11 +369,7 @@ def _extract_v2(
                 "shapes": 0,
                 "importance": 0.0,
                 "reference_code": _safe_read_text(ref_path, data_root_resolved),
-                "input_code": (
-                    _safe_read_text(shared_input_path, data_root_resolved)
-                    if shared_input_path.is_file()
-                    else ""
-                ),
+                "input_code": "",
                 "roofline": None,
                 "roofline_shapes": {},
                 "production_perf": {},
@@ -539,13 +534,9 @@ def _extract_v2(
                     total_prod_perf_shapes += len(measured_sids)
 
                     local_input = app_dir / "input.py"
-                    shared_input = operators_dir / op_id / "input.py"
                     if local_input.is_file():
                         input_code = _safe_read_text(local_input, data_root_resolved)
                         input_source = "collection"
-                    elif shared_input.is_file():
-                        input_code = _safe_read_text(shared_input, data_root_resolved)
-                        input_source = "shared"
                     else:
                         input_code = ""
                         input_source = "missing"

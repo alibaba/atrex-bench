@@ -92,15 +92,24 @@ def test_resolver_v2_by_direct_appearance_dir() -> None:
     assert bundle.reference_path == (V2_FIXTURE / "operators/rms_norm_bf16/reference.py").resolve()
 
 
-def test_resolver_v2_shared_input_fallback(tmp_path: Path) -> None:
+def test_v2_requires_collection_local_input_and_rejects_shared_operator_input(
+    tmp_path: Path,
+) -> None:
     root = _copy_v2_fixture(tmp_path / "data")
     appearance = root / "collections/demo_llm_h20_bf16_tp2_decode/operators/rms_norm_bf16"
     shared_op = root / "operators/rms_norm_bf16"
-    # Move collection-local input.py to shared operators/<op>/input.py
+    # Moving input.py into data/operators/<op>/ must NOT fall back and must fail validation.
     shutil.move(str(appearance / "input.py"), str(shared_op / "input.py"))
 
-    bundle = resolve_reference_bundle(reference_dir=appearance, require_files=True)
-    assert bundle.input_path == (shared_op / "input.py").resolve()
+    with pytest.raises(FileNotFoundError, match="input.py"):
+        resolve_reference_bundle(reference_dir=appearance, require_files=True)
+    with pytest.raises(ValidationError, match="invalid_operator_source"):
+        validate_dataset(root, hardware_dir=HARDWARE_DIR)
+
+    # Removing the stray shared input.py leaves a missing collection-local input.py.
+    (shared_op / "input.py").unlink()
+    with pytest.raises(ValidationError, match="missing_input_generator"):
+        validate_dataset(root, hardware_dir=HARDWARE_DIR)
 
 
 def test_resolver_v1_backward_compat() -> None:

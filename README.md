@@ -340,8 +340,7 @@ workloads (`data/collections/`):
 ```text
 data/
 ├── operators/<operator_id>/
-│   ├── reference.py        # shared class Model(nn.Module)                (agent-visible)
-│   └── input.py            # optional shared _make_inputs fallback        (agent-visible)
+│   └── reference.py        # shared class Model(nn.Module)                (agent-visible)
 └── collections/<collection_id>/
     ├── collection.json     # model, stage, hardware, parallelism, traffic (hidden)
     └── operators/<operator_id>/

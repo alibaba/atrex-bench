@@ -1729,10 +1729,7 @@ def _stage_abba_reference_bundle(reference_dir: Path, artifact_dir: Path) -> Pat
     if bundle.collection_path is not None and bundle.collection_path.is_file():
         _copy_safe(bundle.collection_path, staged_collection_dir / "collection.json")
     if bundle.input_path.is_file():
-        if bundle.input_path.parent == bundle.reference_path.parent:
-            _copy_safe(bundle.input_path, staged_op_dir / "input.py")
-        else:
-            _copy_safe(bundle.input_path, staged_appearance_dir / "input.py")
+        _copy_safe(bundle.input_path, staged_appearance_dir / "input.py")
     for source in (
         bundle.shapes_path,
         bundle.shape_range_path,

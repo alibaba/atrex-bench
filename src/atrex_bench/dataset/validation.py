@@ -37,7 +37,7 @@ _MAX_INVARIANT_COLLECTION = 10_000
 
 _TOP_LEVEL_ALLOWED = {"operators", "collections", "README.md", ".gitkeep"}
 _OPERATOR_REQUIRED_FILES = {"reference.py"}
-_OPERATOR_ALLOWED_FILES = {"reference.py", "input.py"}
+_OPERATOR_ALLOWED_FILES = {"reference.py"}
 _COLLECTION_REQUIRED = {"collection.json", "operators"}
 _COLLECTION_ALLOWED = {"collection.json", "operators", "README.md"}
 _APPEARANCE_REQUIRED_JSON = {
@@ -1319,16 +1319,13 @@ def _validate_appearance(
     if unexpected:
         _fail("invalid_appearance", appearance, f"unexpected files: {sorted(unexpected)}")
 
-    if "input.py" in actual_files:
-        effective_input = appearance / "input.py"
-    elif (operator_dir / "input.py").is_file():
-        effective_input = operator_dir / "input.py"
-    else:
+    if "input.py" not in actual_files:
         _fail(
             "missing_input_generator",
             appearance,
-            "neither collection-local input.py nor shared operator input.py exists",
+            "collection operator appearance is missing required input.py",
         )
+    effective_input = appearance / "input.py"
 
     contract = _operator_contract(operator_dir, input_path=effective_input, cache=contract_cache)
 
@@ -1465,21 +1462,17 @@ def validate_dataset(
         if not OPERATOR_ID_RE.fullmatch(operator_dir.name):
             _fail("invalid_operator_id", operator_dir, "invalid Operator ID (must be snake_case)")
         files = {entry.name for entry in _safe_entries(operator_dir)}
-        if not _OPERATOR_REQUIRED_FILES <= files or files - _OPERATOR_ALLOWED_FILES:
+        if files != _OPERATOR_ALLOWED_FILES:
             _fail(
                 "invalid_operator_source",
                 operator_dir,
-                "Operator must contain reference.py and optional input.py only",
+                "Operator directory must contain reference.py only",
             )
         ref_tree = _python_tree(operator_dir / "reference.py")
         try:
             _function(ref_tree, "forward", class_name="Model")
         except LookupError as exc:
             _fail("invalid_operator_source", operator_dir / "reference.py", str(exc))
-        if "input.py" in files:
-            _operator_contract(
-                operator_dir, input_path=operator_dir / "input.py", cache=contract_cache
-            )
         operator_paths[operator_dir.name] = operator_dir
 
     used_operators: set[str] = set()

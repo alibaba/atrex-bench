@@ -475,9 +475,8 @@ def resolve_input_module(
     """Resolve the input provider module for a reference.
 
     Resolution order:
-        1. Resolved bundle ``input_path`` (collection-local ``input.py`` with
-           shared ``operators/<op>/input.py`` fallback in V2, or sibling
-           ``input.py`` in V1).
+        1. Resolved bundle ``input_path`` (collection-local ``input.py`` in V2,
+           or sibling ``input.py`` in V1).
         2. ``reference_module`` itself if it still defines ``get_inputs`` and
            ``get_init_inputs`` (legacy single-file pattern).
         3. FileNotFoundError otherwise.
