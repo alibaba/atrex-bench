@@ -110,11 +110,11 @@ Checks performed:
 6. AST contract checks on `reference.py` (`class Model`, `forward` signature), `input.py` (`_make_inputs`), `benchmark_contract.mutates_inputs`, and optional `solution.py`.
 7. Hardware profile existence check (`configs/hardware/*.yaml`) and private path/URL leak rejection (while permitting public `https://` artifact links).
 
-## 5. Archiving Legacy V1 (`v1.0.0`)
+## 5. Archiving Legacy V1 (`v0.1.0`)
 
-Before merging the V2 refactor onto `alibaba/atrex-bench` `main`, create an immutable Git tag and GitHub Release at the final V1 commit (`1fa1f0d`):
+Before merging the V2 refactor onto `alibaba/atrex-bench` `main`, create an immutable Git tag and GitHub Release at the final V1 commit (`1fa1f0d`, whose package version is `0.1.0`):
 
 ```bash
-git tag -a v1.0.0 1fa1f0d -m "Atrex-Bench v1.0.0 (Legacy V1 30-operator flat layout archive)"
-git push upstream v1.0.0
+git tag -a v0.1.0 1fa1f0d -m "Atrex-Bench v0.1.0 (Legacy V1 30-operator flat layout archive)"
+git push upstream v0.1.0
 ```

@@ -367,7 +367,7 @@ Curated V2 production benchmark collections are published under `data/collection
 V2 dataset is bundled at `tests/fixtures/v2_dataset/`.
 
 The initial **30** flat-layout V1 operators (`atrex_001`–`atrex_030`) are preserved unmodified
-under the immutable [`v1.0.0`](https://github.com/alibaba/atrex-bench/releases/tag/v1.0.0)
+under the immutable [`v0.1.0`](https://github.com/alibaba/atrex-bench/releases/tag/v0.1.0)
 release tag. The evaluator remains backward-compatible with V1 `--reference-dir` bundles.
 
 When adding or updating collection data, keep `shape_range.json`, `shape_cases.json`,

@@ -76,7 +76,7 @@ site/
 - Shared operators and per-collection appearances (`shape_range.json`, hidden `shape_cases.json`, `input.py`, sanitized `origin`, roofline bounds, and `T_Prod`)
 - Hardware specs (`P_peak`, `B_peak`, optional `launch_overhead_us`)
 
-Empty V2 datasets (`0 collections`) build cleanly with empty-state cards and links to the V2 Data Format docs and `v1.0.0` Legacy Archive. To preview against the bundled V2 fixture:
+Empty V2 datasets (`0 collections`) build cleanly with empty-state cards and links to the V2 Data Format docs and `v0.1.0` Legacy V1 Archive. To preview against the bundled V2 fixture:
 
 ```bash
 DATA_DIR=tests/fixtures/v2_dataset python3 site/scripts/extract-data.py

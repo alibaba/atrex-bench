@@ -7,7 +7,7 @@ const githubRepo = import.meta.env.GITHUB_REPO || 'https://github.com/alibaba/at
 
 export const siteConfig = {
   githubRepo,
-  legacyV1TagUrl: import.meta.env.LEGACY_V1_URL || `${githubRepo}/releases/tag/v1.0.0`,
+  legacyV1TagUrl: import.meta.env.LEGACY_V1_URL || `${githubRepo}/releases/tag/v0.1.0`,
   dockerImage:    import.meta.env.DOCKER_IMAGE  || '<YOUR_REGISTRY>/atrex-bench:rocm7.2',
   dataDir:        import.meta.env.DATA_DIR      || 'data',
   defaultHw:      import.meta.env.DEFAULT_HW    || 'H20',

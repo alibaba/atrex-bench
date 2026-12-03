@@ -59,8 +59,8 @@ python scripts/static_roofline_check.py --data-root data
 
 A self-contained synthetic V2 reference dataset lives in `tests/fixtures/v2_dataset/` for local testing and CI verification.
 
-## Legacy V1 Archive (`v1.0.0`)
+## Legacy V1 Archive (`v0.1.0`)
 
-The initial 30 flat-layout operators (`data/<op>/{reference.py,input.py,shapes.json,metadata.json,roofline.json}` + `data/operator_importance.json`) are archived read-only at release tag **`v1.0.0`** on [`alibaba/atrex-bench`](https://github.com/alibaba/atrex-bench/releases/tag/v1.0.0).
+The initial 30 flat-layout operators (`data/<op>/{reference.py,input.py,shapes.json,metadata.json,roofline.json}` + `data/operator_importance.json`) are archived read-only at release tag **`v0.1.0`** on [`alibaba/atrex-bench`](https://github.com/alibaba/atrex-bench/releases/tag/v0.1.0).
 
 The evaluator (`scripts/run_eval.py`, `atrex_bench.evaluate`, `atrex_bench.shards`, `atrex_bench.ray_data`) remains backward-compatible with legacy V1 `--reference-dir` bundles.
