@@ -1,0 +1,173 @@
+---
+import operatorData from '../data/operators.json';
+import { siteConfig } from '../config';
+
+const { collections = [] } = operatorData as any;
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+
+const stages = [...new Set(collections.map((c: any) => c.stage).filter(Boolean))].sort();
+const hardwareIds = [...new Set(collections.map((c: any) => c.hardware_profile_id).filter(Boolean))].sort();
+
+function stageBadge(stage: string) {
+  if (stage === 'prefill') return 'bg-blue-900/40 text-blue-300 border-blue-800';
+  if (stage === 'decode') return 'bg-purple-900/40 text-purple-300 border-purple-800';
+  if (stage === 'mixed') return 'bg-amber-900/40 text-amber-300 border-amber-800';
+  return 'bg-gray-800 text-gray-300 border-gray-700';
+}
+
+function fmtParallelism(p: Record<string, any> | undefined): string {
+  if (!p || typeof p !== 'object') return '—';
+  const parts: string[] = [];
+  for (const key of ['tp', 'pp', 'ep', 'dp', 'cp']) {
+    if (typeof p[key] === 'number' && p[key] > 1) {
+      parts.push(`${key.toUpperCase()}${p[key]}`);
+    }
+  }
+  return parts.length > 0 ? parts.join(' · ') : 'TP1';
+}
+---
+
+<div class="page-section">
+  <div class="page-container">
+    {collections.length === 0 ? (
+      <div class="card border-dashed border-gray-700 text-center py-14 px-6">
+        <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-brand-900/30 border border-brand-800/50 text-brand-400 text-xs font-mono mb-4">
+          V2 Schema Ready
+        </div>
+        <h2 class="text-xl font-semibold text-white mb-3">No V2 Collections Published Yet</h2>
+        <p class="text-gray-400 text-sm max-w-2xl mx-auto mb-6">
+          The repository has been refactored to the V2 <code class="text-brand-300">Operator + Collection</code> layout.
+          Curated production benchmark collections will be published under <code class="text-gray-300">data/collections/</code>
+          and <code class="text-gray-300">data/operators/</code> in upcoming dataset releases.
+        </p>
+        <div class="flex flex-wrap items-center justify-center gap-3 text-sm">
+          <a href={`${base}/doc/format`}
+             class="px-4 py-2 rounded-lg bg-brand-700 hover:bg-brand-600 text-white font-medium transition-colors">
+            Inspect V2 Data Format
+          </a>
+          <a href={siteConfig.legacyV1TagUrl} target="_blank" rel="noopener noreferrer"
+             class="px-4 py-2 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 transition-colors">
+            Legacy v1.0.0 Archive (30 Operators)
+          </a>
+        </div>
+      </div>
+    ) : (
+      <>
+        <div class="flex flex-wrap items-center gap-3 mb-6">
+          <select id="col-filter-stage" class="bg-gray-800 border border-gray-700 rounded-lg px-3 py-2 text-sm text-gray-300 focus:border-brand-600 focus:outline-none">
+            <option value="">All stages</option>
+            {stages.map((s: string) => <option value={s}>{s}</option>)}
+          </select>
+          <select id="col-filter-hw" class="bg-gray-800 border border-gray-700 rounded-lg px-3 py-2 text-sm text-gray-300 focus:border-brand-600 focus:outline-none">
+            <option value="">All hardware</option>
+            {hardwareIds.map((h: string) => <option value={h}>{h}</option>)}
+          </select>
+          <span id="col-filter-count" class="text-sm text-gray-500 ml-auto">
+            {collections.length} collection{collections.length === 1 ? '' : 's'}
+          </span>
+        </div>
+
+        <div class="grid md:grid-cols-2 gap-6" id="collection-grid">
+          {collections.map((col: any) => {
+            const coveragePct = typeof col.coverage?.captured_kernel_time_ratio === 'number'
+              ? `${(col.coverage.captured_kernel_time_ratio * 100).toFixed(1)}%`
+              : '—';
+            const modelName = col.model?.name || col.model?.family || '—';
+            const quant = col.model?.quantization || '';
+            const engine = col.runtime?.engine || '—';
+            const topOps = (col.operators || []).slice(0, 4);
+            return (
+              <a href={`${base}/collection/${col.id}`}
+                 class="card group hover:border-brand-700 transition-colors block collection-card"
+                 data-stage={col.stage}
+                 data-hw={col.hardware_profile_id}>
+                <div class="flex items-start justify-between gap-3 mb-2">
+                  <div>
+                    <h3 class="text-base font-semibold text-white group-hover:text-brand-300 transition-colors">
+                      {col.display_name}
+                    </h3>
+                    <code class="text-xs text-gray-500 font-mono">{col.id}</code>
+                  </div>
+                  <span class={`badge text-xs shrink-0 ${stageBadge(col.stage)}`}>{col.stage}</span>
+                </div>
+
+                {col.description && (
+                  <p class="text-xs text-gray-400 mb-4 line-clamp-2">{col.description}</p>
+                )}
+
+                <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs mb-4 bg-gray-900/60 rounded-lg p-3 border border-gray-800/60">
+                  <div>
+                    <div class="text-gray-500">Model</div>
+                    <div class="text-gray-200 font-mono truncate" title={modelName}>{modelName}</div>
+                  </div>
+                  <div>
+                    <div class="text-gray-500">Hardware</div>
+                    <div class="text-brand-300 font-mono">{col.hardware_profile_id || '—'}</div>
+                  </div>
+                  <div>
+                    <div class="text-gray-500">Parallelism</div>
+                    <div class="text-gray-200 font-mono">{fmtParallelism(col.parallelism)}</div>
+                  </div>
+                  <div>
+                    <div class="text-gray-500">Coverage</div>
+                    <div class="text-gray-200 font-mono">{coveragePct}</div>
+                  </div>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-2 text-xs text-gray-400 mb-3">
+                  <span class="font-mono text-gray-300">{col.operator_count} ops</span>
+                  <span class="text-gray-700">&middot;</span>
+                  <span class="font-mono text-gray-300">{col.shape_count} shapes</span>
+                  {quant && (
+                    <>
+                      <span class="text-gray-700">&middot;</span>
+                      <span class="font-mono">{quant}</span>
+                    </>
+                  )}
+                  <span class="text-gray-700">&middot;</span>
+                  <span class="font-mono">{engine}</span>
+                </div>
+
+                {topOps.length > 0 && (
+                  <div class="flex flex-wrap gap-1.5 pt-3 border-t border-gray-800/60">
+                    {topOps.map((op: any) => (
+                      <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-gray-800/70 text-gray-300 text-xs font-mono">
+                        <span>{op.operator_id}</span>
+                        <span class="text-brand-400">{(op.weight * 100).toFixed(0)}%</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </a>
+            );
+          })}
+        </div>
+      </>
+    )}
+  </div>
+</div>
+
+<script>
+  const stageSel = document.getElementById('col-filter-stage') as HTMLSelectElement | null;
+  const hwSel = document.getElementById('col-filter-hw') as HTMLSelectElement | null;
+  const countEl = document.getElementById('col-filter-count');
+  const cards = document.querySelectorAll('.collection-card');
+
+  function applyCollectionFilters() {
+    const stage = stageSel?.value || '';
+    const hw = hwSel?.value || '';
+    let visible = 0;
+    cards.forEach((card) => {
+      const el = card as HTMLElement;
+      const show = (!stage || el.dataset.stage === stage) && (!hw || el.dataset.hw === hw);
+      el.style.display = show ? '' : 'none';
+      if (show) visible++;
+    });
+    if (countEl) {
+      countEl.textContent = `${visible} collection${visible === 1 ? '' : 's'}`;
+    }
+  }
+
+  stageSel?.addEventListener('change', applyCollectionFilters);
+  hwSel?.addEventListener('change', applyCollectionFilters);
+</script>

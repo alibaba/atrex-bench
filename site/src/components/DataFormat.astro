@@ -1,19 +1,36 @@
 ---
+import { siteConfig } from '../config';
 ---
 
 <div class="page-section">
   <div class="page-container">
+    <h2 class="section-heading !mt-0">V2 Directory Layout (Operator + Collection)</h2>
+    <p class="text-gray-400 text-sm mb-4">
+      Shared PyTorch operator semantics live once under <code class="text-brand-400">data/operators/</code>.
+      Each real-world deployment scenario lives under <code class="text-brand-400">data/collections/</code>
+      with its own shape domain, hidden evaluation shapes, roofline bounds, and operator weights.
+    </p>
+
     <div class="card mb-8">
-      <pre class="text-sm text-gray-400 font-mono leading-relaxed"><code>data/&lt;source&gt;/&lt;operator_name&gt;/
-├── reference.py     <span class="text-brand-400"># class Model(nn.Module)</span>
-├── input.py         <span class="text-brand-400"># _make_inputs(**kwargs) -> dict[str, Tensor]</span>
-├── shapes.json      <span class="text-brand-400"># shape spec (dict keyed by id)</span>
-├── metadata.json    <span class="text-brand-400"># id / dtype / origin (not visible to agent)</span>
-└── roofline.json    <span class="text-brand-400"># W / Q / SOL_time (not visible to agent)</span></code></pre>
+      <pre class="text-sm text-gray-400 font-mono leading-relaxed"><code>data/
+├── operators/
+│   └── &lt;operator_id&gt;/
+│       ├── reference.py       <span class="text-brand-400"># shared PyTorch semantics: class Model(nn.Module)</span>
+│       └── input.py           <span class="text-gray-500"># optional shared fallback for _make_inputs(**kwargs)</span>
+└── collections/
+    └── &lt;collection_id&gt;/
+        ├── collection.json    <span class="text-amber-400"># model, stage, hardware, parallelism, traffic (hidden)</span>
+        └── operators/
+            └── &lt;operator_id&gt;/
+                ├── input.py          <span class="text-brand-400"># _make_inputs(**kwargs) -&gt; dict[str, Tensor]</span>
+                ├── shape_range.json  <span class="text-brand-400"># agent-visible domain + cross_field_invariants</span>
+                ├── shape_cases.json  <span class="text-red-400"># concrete evaluation shapes (HIDDEN from agent)</span>
+                ├── metadata.json     <span class="text-amber-400"># weights, sanitized origin, T_Prod, contracts (hidden)</span>
+                └── roofline.json     <span class="text-amber-400"># W / Q / SOL_time_ms per hardware (hidden)</span></code></pre>
     </div>
 
     <h2 class="section-heading" data-i18n="dataformat.visibility">Visibility Layers</h2>
-    <div class="card overflow-hidden p-0">
+    <div class="card overflow-hidden p-0 mb-8">
       <div class="overflow-x-auto">
         <table class="w-full text-sm">
           <thead>
@@ -26,38 +43,57 @@
           </thead>
           <tbody class="text-gray-300">
             <tr class="border-b border-gray-800/30">
-              <td class="py-3 px-4 font-mono text-xs text-white">reference.py</td>
-              <td class="py-3 px-4 text-sm" data-i18n="dataformat.ref.role">PyTorch reference (class Model)</td>
+              <td class="py-3 px-4 font-mono text-xs text-white">operators/&lt;op&gt;/reference.py</td>
+              <td class="py-3 px-4 text-sm">Shared PyTorch reference (<code class="text-xs">class Model</code>)</td>
               <td class="py-3 px-4 text-center text-green-400">&#x2713;</td>
               <td class="py-3 px-4 text-center text-green-400">&#x2713;</td>
             </tr>
             <tr class="border-b border-gray-800/30">
-              <td class="py-3 px-4 font-mono text-xs text-white">input.py</td>
-              <td class="py-3 px-4 text-sm" data-i18n="dataformat.input.role">Input constructor (_make_inputs)</td>
+              <td class="py-3 px-4 font-mono text-xs text-white">.../input.py</td>
+              <td class="py-3 px-4 text-sm">Input constructor (<code class="text-xs">_make_inputs(**kwargs)</code>, collection-local or shared fallback)</td>
               <td class="py-3 px-4 text-center text-green-400">&#x2713;</td>
               <td class="py-3 px-4 text-center text-green-400">&#x2713;</td>
             </tr>
             <tr class="border-b border-gray-800/30">
-              <td class="py-3 px-4 font-mono text-xs text-white">shapes.json</td>
-              <td class="py-3 px-4 text-sm" data-i18n="dataformat.shapes.role">Shape specifications (init + input kwargs)</td>
+              <td class="py-3 px-4 font-mono text-xs text-white">.../shape_range.json</td>
+              <td class="py-3 px-4 text-sm">Parameter ranges, discrete sets, and <code class="text-xs">cross_field_invariants</code></td>
               <td class="py-3 px-4 text-center text-green-400">&#x2713;</td>
               <td class="py-3 px-4 text-center text-green-400">&#x2713;</td>
             </tr>
             <tr class="border-b border-gray-800/30">
-              <td class="py-3 px-4 font-mono text-xs text-white">metadata.json</td>
-              <td class="py-3 px-4 text-sm" data-i18n="dataformat.meta.role">Operator identity + upstream provenance</td>
+              <td class="py-3 px-4 font-mono text-xs text-white">.../shape_cases.json</td>
+              <td class="py-3 px-4 text-sm">Concrete evaluation shape cases (<code class="text-xs">init_kwargs</code> + <code class="text-xs">input_kwargs</code>)</td>
+              <td class="py-3 px-4 text-center text-red-400">&#x2717;</td>
+              <td class="py-3 px-4 text-center text-green-400">&#x2713;</td>
+            </tr>
+            <tr class="border-b border-gray-800/30">
+              <td class="py-3 px-4 font-mono text-xs text-white">.../metadata.json</td>
+              <td class="py-3 px-4 text-sm">Collection weight, sanitized engine entrypoint, <code class="text-xs">T_Prod</code>, tolerance contracts</td>
+              <td class="py-3 px-4 text-center text-red-400">&#x2717;</td>
+              <td class="py-3 px-4 text-center text-green-400">&#x2713;</td>
+            </tr>
+            <tr class="border-b border-gray-800/30">
+              <td class="py-3 px-4 font-mono text-xs text-white">.../roofline.json</td>
+              <td class="py-3 px-4 text-sm">Semantic W/Q estimates and per-hardware <code class="text-xs">SOL_time_ms</code></td>
               <td class="py-3 px-4 text-center text-red-400">&#x2717;</td>
               <td class="py-3 px-4 text-center text-green-400">&#x2713;</td>
             </tr>
             <tr>
-              <td class="py-3 px-4 font-mono text-xs text-white">roofline.json</td>
-              <td class="py-3 px-4 text-sm" data-i18n="dataformat.roof.role">Roofline estimates (W / Q / SOL_time)</td>
+              <td class="py-3 px-4 font-mono text-xs text-white">collections/&lt;cid&gt;/collection.json</td>
+              <td class="py-3 px-4 text-sm">Deployment manifest (model, stage, hardware profile, parallelism, traffic)</td>
               <td class="py-3 px-4 text-center text-red-400">&#x2717;</td>
               <td class="py-3 px-4 text-center text-green-400">&#x2713;</td>
             </tr>
           </tbody>
         </table>
       </div>
+    </div>
+
+    <div class="card text-sm text-gray-400">
+      <strong class="text-white">Legacy V1 Archive:</strong> The original 30 flat-directory operators (<code class="text-xs">data/&lt;op&gt;/shapes.json</code>) are preserved read-only at{' '}
+      <a href={siteConfig.legacyV1TagUrl} target="_blank" rel="noopener noreferrer" class="text-brand-400 hover:underline">
+        release tag v1.0.0
+      </a>. The evaluator remains backward-compatible with V1 <code class="text-xs">--reference-dir</code> bundles.
     </div>
   </div>
 </div>

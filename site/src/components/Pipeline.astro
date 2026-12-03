@@ -113,7 +113,7 @@
       
     </h2>
     <p lang="en" class="text-gray-400 mb-4">
-      The generation workspace never sees <code class="text-brand-400">metadata.json</code> (upstream symbol and provenance) or <code class="text-brand-400">roofline.json</code> (SOL bounds and W/Q values), so a model can neither retrieve the reference implementation by name nor fit its output to the scoring formula. What this isolation leaves available is specification shortcutting — satisfying the PyTorch reference with a non-DSL implementation — which the DSL-adoption metric makes visible rather than hiding.
+      The generation workspace only exposes <code class="text-brand-400">reference.py</code>, <code class="text-brand-400">input.py</code>, and <code class="text-brand-400">shape_range.json</code>. It never sees <code class="text-brand-400">shape_cases.json</code> (concrete hidden evaluation shapes), <code class="text-brand-400">collection.json</code>, <code class="text-brand-400">metadata.json</code> (sanitized engine entrypoint and production baselines), or <code class="text-brand-400">roofline.json</code> (SOL bounds and W/Q values), preventing shape overfitting and target leakage.
     </p>
     </div>
 </div>

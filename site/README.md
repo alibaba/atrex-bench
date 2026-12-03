@@ -70,16 +70,20 @@ site/
 
 ## Data Pipeline
 
-`scripts/extract-data.py` reads from the repo's `data/` directory and `configs/hardware/`
-to generate `src/data/operators.json`. This file includes:
+`scripts/extract-data.py` (pure Python stdlib — no `pip install` needed in CI) reads from the repo's `data/` directory (auto-detecting V2 `operators/` + `collections/` or legacy V1 flat dirs) and `configs/hardware/` to generate `src/data/operators.json`. This file includes:
 
-- 30 operator metadata (id, dtype, framework, importance, phase)
-- Per-operator roofline summaries (AI, regime, SOL times per hardware)
-- Per-shape roofline bounds for XPU-A
-- Production kernel performance baselines (XPU-A)
-- Hardware specs (P_peak, B_peak)
+- V2 collection manifests (model, stage, hardware profile, parallelism, traffic, coverage, weighted operator list)
+- Shared operators and per-collection appearances (`shape_range.json`, hidden `shape_cases.json`, `input.py`, sanitized `origin`, roofline bounds, and `T_Prod`)
+- Hardware specs (`P_peak`, `B_peak`, optional `launch_overhead_us`)
 
-Run it whenever `data/` or `configs/hardware/` changes.
+Empty V2 datasets (`0 collections`) build cleanly with empty-state cards and links to the V2 Data Format docs and `v1.0.0` Legacy Archive. To preview against the bundled V2 fixture:
+
+```bash
+DATA_DIR=tests/fixtures/v2_dataset python3 site/scripts/extract-data.py
+cd site && npm run build
+```
+
+Run `python3 site/scripts/extract-data.py` whenever `data/` or `configs/hardware/` changes.
 
 ## Internationalization
 

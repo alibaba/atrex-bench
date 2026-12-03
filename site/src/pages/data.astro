@@ -1,13 +1,18 @@
 ---
 import Layout from '../layouts/Layout.astro';
 import PageHeader from '../components/PageHeader.astro';
+import CollectionCatalog from '../components/CollectionCatalog.astro';
 import OperatorCatalog from '../components/OperatorCatalog.astro';
 import OperatorChart from '../components/OperatorChart.astro';
 import RooflineDetail from '../components/RooflineDetail.astro';
 import ShapeView from '../components/ShapeView.astro';
 import operatorData from '../data/operators.json';
+
 const { stats } = operatorData as any;
-const subtitle = `${stats.operators} production operators with ${stats.shapes} hot shapes, importance weights from ${stats.traces_profiled.toLocaleString()} production profiles, roofline bounds across ${stats.hardware} hardware platforms, and deployed kernel baselines.`;
+const collectionsCount = stats.collections ?? 0;
+const subtitle = collectionsCount > 0
+  ? `${collectionsCount} deployment collections sharing ${stats.operators} reusable operators (${stats.appearances} appearances, ${stats.shapes} evaluation shapes) with roofline bounds across ${stats.hardware} hardware platforms.`
+  : `V2 Operator + Collection benchmark portal — ${stats.hardware} hardware profiles configured; curated production collections are being onboarded.`;
 ---
 
 <Layout title="Data — Atrex-Bench">
@@ -20,9 +25,12 @@ const subtitle = `${stats.operators} production operators with ${stats.shapes} h
 
   <!-- Tab switcher -->
   <div class="page-container pt-8">
-    <div class="flex gap-1 border-b border-gray-800">
-      <button id="tab-general" class="tab-btn tab-active px-5 py-2.5 text-sm font-medium rounded-t-lg transition-colors">
-        General View
+    <div class="flex flex-wrap gap-1 border-b border-gray-800">
+      <button id="tab-collections" class="tab-btn tab-active px-5 py-2.5 text-sm font-medium rounded-t-lg transition-colors">
+        Collections ({collectionsCount})
+      </button>
+      <button id="tab-operators" class="tab-btn px-5 py-2.5 text-sm font-medium rounded-t-lg transition-colors">
+        Operators ({stats.operators})
       </button>
       <button id="tab-hardware" class="tab-btn px-5 py-2.5 text-sm font-medium rounded-t-lg transition-colors">
         Hardware View
@@ -33,8 +41,13 @@ const subtitle = `${stats.operators} production operators with ${stats.shapes} h
     </div>
   </div>
 
-  <!-- General View -->
-  <div id="panel-general">
+  <!-- Collections View -->
+  <div id="panel-collections">
+    <CollectionCatalog />
+  </div>
+
+  <!-- Operators View -->
+  <div id="panel-operators" class="hidden">
     <OperatorCatalog />
     <OperatorChart />
   </div>
@@ -66,7 +79,7 @@ const subtitle = `${stats.operators} production operators with ${stats.shapes} h
 </style>
 
 <script>
-  const tabs = ['general', 'hardware', 'shape'] as const;
+  const tabs = ['collections', 'operators', 'hardware', 'shape'] as const;
   type Tab = typeof tabs[number];
 
   const tabEls = Object.fromEntries(tabs.map(t => [t, document.getElementById(`tab-${t}`)!]));
