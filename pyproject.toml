@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "atrex-bench"
-version = "0.1.0"
+version = "0.2.0"
 description = "Atrex-Bench: End-to-end benchmark for kernel generation across multiple DSLs (Triton/Gluon/FlyDSL/CuteDSL)"
 requires-python = ">=3.10"
 classifiers = [
@@ -33,6 +33,7 @@ dev = [
 atrex-check-compile = "atrex_bench.cli.check_compile:main"
 atrex-check-correctness = "atrex_bench.cli.check_correctness:main"
 atrex-run-eval = "atrex_bench.cli.run_eval:main"
+atrex-validate-dataset = "atrex_bench.cli.validate_dataset:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

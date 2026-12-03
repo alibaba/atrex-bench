@@ -1,0 +1,16 @@
+{
+  "init_kwargs": {
+    "eps": 1e-06
+  },
+  "input_kwargs": {
+    "num_tokens": {
+      "type": "integer",
+      "min": 1,
+      "max": 64
+    },
+    "hidden_size": 128
+  },
+  "cross_field_invariants": [
+    "num_tokens <= 64"
+  ]
+}

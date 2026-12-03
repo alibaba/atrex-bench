@@ -1,0 +1,60 @@
+{
+  "schema_version": "atrex.collection_operator_metadata.v2",
+  "display_name": "RMSNorm (BF16)",
+  "description": "BF16 root-mean-square layer normalization for decode token batches.",
+  "operator_family": "normalization",
+  "dtype": "bf16",
+  "tags": [
+    "bf16",
+    "norm",
+    "decode"
+  ],
+  "origin": {
+    "framework": "vLLM",
+    "module": "vllm.model_executor.layers.layernorm",
+    "symbol": "RMSNorm",
+    "version": "0.11.0"
+  },
+  "benchmark_contract": {
+    "mutates_inputs": [],
+    "defined_outputs": {}
+  },
+  "validation": {
+    "status": "run_eval_validated",
+    "correctness_scope": "all_outputs_and_readonly_inputs",
+    "evidence": [
+      "synthetic_v2_fixture"
+    ]
+  },
+  "scoring": {
+    "operator_weight": 1.0
+  },
+  "cases": {
+    "0": {
+      "current_case_sha256": "b5e7db60dbf6b353bf1194bde80ef2f50c6eab68d707fa053edd85ad70d6b225",
+      "description": "tokens=1",
+      "dtype_compute": "bf16",
+      "frequency_weight": 0.5,
+      "production_performance": {
+        "H20": {
+          "performance_us": 9.0,
+          "framework": "vLLM",
+          "benchmark_mode": "eager"
+        }
+      }
+    },
+    "1": {
+      "current_case_sha256": "a9ded0bb6c8325313c2725129e7b2fe023c2abaaf384963fc5362428b7f955cd",
+      "description": "tokens=8",
+      "dtype_compute": "bf16",
+      "frequency_weight": 0.5,
+      "production_performance": {
+        "H20": {
+          "performance_us": 10.5,
+          "framework": "vLLM",
+          "benchmark_mode": "eager"
+        }
+      }
+    }
+  }
+}

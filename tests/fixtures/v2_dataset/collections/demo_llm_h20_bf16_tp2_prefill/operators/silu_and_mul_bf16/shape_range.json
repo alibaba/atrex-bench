@@ -1,0 +1,14 @@
+{
+  "init_kwargs": {},
+  "input_kwargs": {
+    "num_tokens": {
+      "type": "integer",
+      "min": 16,
+      "max": 4096
+    },
+    "intermediate_size": 256
+  },
+  "cross_field_invariants": [
+    "num_tokens >= 16"
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/alibaba/atrex-bench/schemas/shape_cases.schema.json",
+  "title": "Atrex-Bench Collection Operator Shape Cases (V2)",
+  "description": "Evaluation-only discrete shape cases keyed by local shape_id. Hidden from generation-stage agents.",
+  "type": "object",
+  "minProperties": 1,
+  "propertyNames": {
+    "minLength": 1
+  },
+  "additionalProperties": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["init_kwargs", "input_kwargs"],
+    "properties": {
+      "init_kwargs": {
+        "oneOf": [
+          { "type": "null" },
+          { "type": "object" }
+        ]
+      },
+      "input_kwargs": {
+        "type": "object"
+      }
+    }
+  }
+}
