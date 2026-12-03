@@ -116,12 +116,11 @@ def _snapshot_sources(config):
     files, paths, python_dirs = {}, {}, []
 
     def add(source: Path, destination: str, *, expected_root: Path | None = None):
-        if source.is_symlink():
-            raise ValueError(f"Refusing to snapshot symlink: {source}")
-        if expected_root is not None and not source.resolve().is_relative_to(
-            expected_root.resolve()
-        ):
-            raise ValueError(f"Snapshot source escapes {expected_root}: {source}")
+        if expected_root is not None:
+            if source.is_symlink():
+                raise ValueError(f"Refusing to snapshot symlink: {source}")
+            if not source.resolve().is_relative_to(expected_root.resolve()):
+                raise ValueError(f"Snapshot source escapes {expected_root}: {source}")
         files[destination] = source.read_bytes()
 
     ref_bundle = resolve_reference_bundle(
@@ -172,13 +171,10 @@ def _snapshot_sources(config):
         paths["reference_dir"] = reference_dest
         python_dirs.append(reference_dest)
         for source in reference.rglob("*"):
-            if source.is_symlink():
-                raise ValueError(f"Refusing to snapshot symlink: {source}")
             if source.is_file() and "__pycache__" not in source.parts:
                 add(
                     source,
                     f"{reference_dest}/{source.relative_to(reference).as_posix()}",
-                    expected_root=reference,
                 )
     for role in ("input", "baseline_input"):
         if config.get(role) is None:

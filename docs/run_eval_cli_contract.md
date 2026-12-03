@@ -36,14 +36,17 @@ start an evaluation, the subprocess fails abnormally, or the result artifacts ar
 | `reference_dir` | path | Required unless `collection` + `operator` are set | Either a V2 collection appearance directory (`data/collections/<cid>/operators/<op>`) or a legacy V1 flat operator directory containing `reference.py`, `input.py`, `shapes.json`, and `metadata.json`. |
 | `collection` | string | Required with `operator` when omitting `reference_dir` | V2 collection ID under `<data_dir>/collections/`. Mutually exclusive with `reference_dir`. |
 | `operator` | string | Required with `collection` when omitting `reference_dir` | V2 operator ID under `<data_dir>/collections/<collection>/operators/`. Mutually exclusive with `reference_dir`. |
-| `data_dir` | path | Optional | Dataset root directory for `collection` + `operator` selectors (defaults to `data`). |
+| `data_dir` | path | Optional | Dataset root directory for `collection` + `operator` selectors (defaults to `data`). Cannot be combined with `reference_dir`. |
 | `output` | path | Always | Root directory for evaluation artifacts. |
 | `checkpoint_dir` | path | Optional | Root directory for correctness/performance checkpoints. |
 
 For V2 targets:
 - Artifact directories use `<output>/<timestamp>/<collection>__<operator>/` to avoid collisions when the same shared operator is evaluated across multiple collections.
-- `eval_result.json["kernel"]` includes `"collection"`, `"operator"`, `"id": "<collection>/<operator>"`, `"name": "<operator>"`, and `"dtype"` (resolved from `metadata.json` `cases[*].dtype_compute` with fallback to top-level `dtype`).
+- Regular V2 evaluations archive both flat inspection copies and a self-contained replayable mini V2 tree under `<artifact_dir>/reference_v2/`; `staging_manifest.json` records `archived_reference_dir` pointing to `<artifact_dir>/reference_v2/collections/<collection>/operators/<operator>` so an evaluation can be replayed standalone after the original dataset tree is unavailable.
+- `eval_result.json["kernel"]` includes `"collection"`, `"operator"`, `"id": "<collection>/<operator>"`, `"name": "<operator>"`, and `"dtype"` (resolved per selected shape from `metadata.json` `cases[*].dtype_compute` with fallback to top-level `dtype`, or `"mixed"` when selected shapes disagree on compute dtype).
 - `shape_selection.source_hashes` hashes `reference.py` (from `data/operators/<op>/`), `input.py` (from the collection appearance), `shape_cases.json`, `metadata.json`, and `collection.json`.
+- Symlinks are strictly rejected within V2 dataset bundles (`operators/`, `collections/`, appearances), whereas legacy V1 `--reference-dir` bundles continue to follow symlinks for backward compatibility.
+- Note on `shape_ids`: V2 schemas allow nonnumeric shape IDs matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`; downstream integrations expecting integer-parseable shape IDs should use numeric string IDs or apply a deterministic mapping.
 - Ray Data distribution (`distribution="ray_data"`) automatically snapshots the required V2 mini-tree (`operators/<op>/`, `collections/<cid>/collection.json`, and `collections/<cid>/operators/<op>/`) to workers.
 
 The candidate file must expose `class Model`.

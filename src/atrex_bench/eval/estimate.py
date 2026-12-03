@@ -346,7 +346,7 @@ def _estimate_q_profiled_impl_op_trace(
             passed=False,
             mode="Q_profiled_impl",
             operator_name=infer_operator_id(module_path, bundle=resolved_bundle),
-            module_path=str(actual_module_path),
+            module_path=str(module_path),
             device=str(get_device(device)),
             units="bytes",
             precision={

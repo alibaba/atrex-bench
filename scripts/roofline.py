@@ -7,18 +7,24 @@ Two modes:
          --w-flops 8.8e12 --q-bytes 1.6e9 --dtype bf16 \
          --hardware configs/hardware/XPU-A.yaml
 
-  2) Per-operator — refresh roofline.json end-to-end:
+  2) Per-operator — refresh roofline.json end-to-end (V2 or legacy V1):
        python scripts/roofline.py \
-         --operator data/block_scaled_mm \
-         --hardware configs/hardware/XPU-A.yaml
+         --collection demo_llm_h20_bf16_tp2_prefill \
+         --operator rms_norm_bf16 \
+         --data-dir tests/fixtures/v2_dataset \
+         --hardware configs/hardware/H20.yaml
+
+     Legacy V1 flat operator directories (or direct V2 appearance paths) are
+     also supported via ``--operator <path>`` without ``--collection``.
 
      By default this is the *one-shot* flow: for every sid in
-     <op_dir>/shapes.json it runs estimate(W_theoretical) +
-     estimate(Q_semantic_lower_bound) against reference.py, writes
-     ``semantic_W_flops`` (per-dtype) / ``semantic_Q_read_bytes`` /
-     ``semantic_Q_write_bytes`` into roofline.json, then computes
-     ``SOL_time_ms[<hardware.name>]`` from those values. Failed shapes (OOM,
-     model load errors, …) get null W/Q and are reported on stderr.
+     ``shape_cases.json`` (V2) or ``shapes.json`` (V1) it runs
+     ``estimate(W_theoretical)`` + ``estimate(Q_semantic_lower_bound)`` against
+     ``reference.py``, writes ``semantic_W_flops`` (per-dtype) /
+     ``semantic_Q_read_bytes`` / ``semantic_Q_write_bytes`` into
+     ``roofline.json``, then computes ``SOL_time_ms[<hardware.name>]`` from
+     those values. Failed shapes (OOM, model load errors, …) get null W/Q and
+     are reported on stderr.
 
      Add ``--skip-wq`` to keep existing W/Q values and only recompute SOL
      (CPU-only path; useful when adding a new SKU yaml without re-estimating).
@@ -518,11 +524,34 @@ def _chunk_gated_delta_rule_state_q(shape: dict[str, Any]) -> tuple[int, int]:
     return q_read, q_write
 
 
+_V2_DTYPE_SUFFIXES: tuple[str, ...] = (
+    "_fp8_e4m3",
+    "_fp8_e5m2",
+    "_nvfp4",
+    "_mxfp4",
+    "_bf16",
+    "_fp16",
+    "_fp32",
+    "_fp8",
+    "_int8",
+    "_int4",
+)
+
+
+def _canonical_override_op_name(op_name: str) -> str:
+    """Normalize a V2 dtype-suffixed operator ID to its canonical override key."""
+    for suffix in _V2_DTYPE_SUFFIXES:
+        if op_name.endswith(suffix) and len(op_name) > len(suffix):
+            return op_name[: -len(suffix)]
+    return op_name
+
+
 def _operator_static_wq_override(
     op_name: str,
     shape: dict[str, Any],
 ) -> tuple[dict[str, int], int, int] | None:
-    if op_name == "fp8_blockscale_fused_moe":
+    canonical = _canonical_override_op_name(op_name)
+    if canonical == "fp8_blockscale_fused_moe":
         return _fp8_blockscale_fused_moe_wq(shape)
     return None
 
@@ -531,9 +560,10 @@ def _operator_static_q_override(
     op_name: str,
     shape: dict[str, Any],
 ) -> tuple[int, int] | None:
-    if op_name == "fused_moe":
+    canonical = _canonical_override_op_name(op_name)
+    if canonical == "fused_moe":
         return _fused_moe_q(shape)
-    if op_name == "chunk_gated_delta_rule_state":
+    if canonical == "chunk_gated_delta_rule_state":
         return _chunk_gated_delta_rule_state_q(shape)
     return None
 
@@ -656,7 +686,7 @@ def _refresh_wq_from_reference(
                 #   3. integer dtypes -> empty W bucket (compute leg skipped, SOL = Q/B_peak)
                 total_flops = int(w_res.value or 0)
                 shape_dtype = _load_metadata_dtype(op_dir, shape_id=sid) or metadata_dtype_default
-                if shape_dtype is not None and "+" in shape_dtype:
+                if shape_dtype is not None and (shape_dtype == "mixed" or "+" in shape_dtype):
                     shape_dtype = None
                 if shape_dtype is not None:
                     if shape_dtype in _INTEGER_DTYPES:
@@ -835,12 +865,18 @@ def _run_per_operator(args: argparse.Namespace) -> int:
         op_dir = bundle.reference_dir
     else:
         op_dir = Path(args.operator)
-    if op_dir.is_symlink():
-        raise ValueError(f"Refusing symlinked operator directory: {op_dir}")
+        bundle = resolve_reference_bundle(reference_dir=op_dir, require_files=False)
     if not op_dir.is_dir():
-        raise FileNotFoundError(f"Operator directory not found: {op_dir}")
+        hint = (
+            " (for a V2 dataset operator ID, also pass --collection <collection_id>)"
+            if getattr(args, "collection", None) is None
+            and "/" not in str(args.operator)
+            and "\\" not in str(args.operator)
+            else ""
+        )
+        raise FileNotFoundError(f"Operator directory not found: {op_dir}{hint}")
     roofline_path = op_dir / "roofline.json"
-    if roofline_path.is_symlink():
+    if bundle.is_v2 and roofline_path.is_symlink():
         raise ValueError(f"Refusing symlinked roofline file: {roofline_path}")
     raw = _load_roofline_json(roofline_path)
 
@@ -1087,7 +1123,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--data-dir",
         type=Path,
-        default=Path("data"),
+        default=None,
         help="Dataset root directory for --collection/--operator (default: data).",
     )
     parser.add_argument(
@@ -1160,6 +1196,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.collection is not None and not args.operator:
         parser.error("--collection requires --operator <operator_id>.")
+    if args.data_dir is not None and args.collection is None:
+        parser.error("--data-dir can only be used together with --collection and --operator.")
     if not standalone and not per_op:
         parser.error(
             "must pass either --operator <dir> (or --collection <cid> --operator <op>) "

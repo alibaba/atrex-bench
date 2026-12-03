@@ -58,7 +58,6 @@ def main(argv: list[str] | None = None) -> int:
             args.data_dir,
             hardware_dir=None if args.skip_hardware_check else args.hardware_dir,
             allow_empty=args.allow_empty,
-            check_hardware_profiles=not args.skip_hardware_check,
         )
     except ValidationError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

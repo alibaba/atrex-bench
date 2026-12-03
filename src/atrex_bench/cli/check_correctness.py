@@ -37,7 +37,7 @@ def main() -> int:
     parser.add_argument(
         "--data-dir",
         type=Path,
-        default=Path("data"),
+        default=None,
         help="Dataset root directory for --collection/--operator (default: data)",
     )
     parser.add_argument(
@@ -89,6 +89,8 @@ def main() -> int:
             parser.error(str(exc))
         reference_target = bundle.reference_dir
     elif args.reference is not None:
+        if args.data_dir is not None:
+            parser.error("--data-dir can only be used together with --collection and --operator")
         reference_target = args.reference
     else:
         parser.error("Either --reference or (--collection and --operator) is required")

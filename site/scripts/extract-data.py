@@ -342,7 +342,6 @@ def _extract_v2(
 
     total_shapes = 0
     total_prod_perf_shapes = 0
-    total_traffic_samples = 0
 
     data_root_resolved = DATA_DIR.resolve()
     # Pre-seed shared operators from data/operators/<op_id>/reference.py
@@ -387,71 +386,32 @@ def _extract_v2(
                 continue
             manifest = json.loads(_safe_read_text(manifest_path, data_root_resolved))
             col_id = _safe_id(col_dir.name, "collection_id")
-            deployment = (
-                manifest.get("deployment")
-                if isinstance(manifest.get("deployment"), dict)
-                else manifest
-            )
-            col_hw_raw = str(
-                deployment.get("hardware_profile_id")
-                or manifest.get("hardware_profile_id")
-                or ""
-            )
+            deployment = manifest["deployment"]
+            col_hw_raw = str(deployment["hardware_profile_id"])
             col_hw = _match_hw_name(col_hw_raw, hw_names) or col_hw_raw
-            stage = str(manifest.get("stage") or "unknown")
-            traffic = manifest.get("traffic") if isinstance(manifest.get("traffic"), dict) else {}
-            sample_count = traffic.get("sample_count")
-            if isinstance(sample_count, int) and not isinstance(sample_count, bool):
-                total_traffic_samples += sample_count
+            stage = str(manifest["stage"])
+            traffic = manifest["traffic"]
 
-            raw_model = (
-                deployment.get("model")
-                if isinstance(deployment.get("model"), dict)
-                else (manifest.get("model") if isinstance(manifest.get("model"), dict) else {})
-            )
+            raw_model = deployment["model"]
             norm_model = {
                 **raw_model,
-                "name": str(raw_model.get("name") or raw_model.get("id") or ""),
+                "name": str(raw_model["id"]),
                 "quantization": str(
-                    raw_model.get("quantization")
-                    or raw_model.get("weight_quantization")
-                    or raw_model.get("runtime_dtype")
-                    or ""
+                    raw_model["weight_quantization"]
+                    if raw_model["weight_quantization"] != "none"
+                    else raw_model["runtime_dtype"]
                 ),
             }
-            raw_runtime = (
-                deployment.get("runtime")
-                if isinstance(deployment.get("runtime"), dict)
-                else (manifest.get("runtime") if isinstance(manifest.get("runtime"), dict) else {})
-            )
+            raw_runtime = deployment["runtime"]
             norm_runtime = {
                 **raw_runtime,
-                "engine": str(raw_runtime.get("engine") or raw_runtime.get("framework") or ""),
-                "engine_version": str(
-                    raw_runtime.get("engine_version") or raw_runtime.get("version") or ""
-                ),
+                "engine": str(raw_runtime["framework"]),
+                "engine_version": str(raw_runtime["version"]),
             }
-            raw_parallelism = (
-                deployment.get("parallelism")
-                if isinstance(deployment.get("parallelism"), dict)
-                else (
-                    manifest.get("parallelism")
-                    if isinstance(manifest.get("parallelism"), dict)
-                    else {}
-                )
-            )
-            serving_mode = str(
-                deployment.get("serving_mode") or manifest.get("serving_mode") or ""
-            )
-            accelerator_count = deployment.get("accelerator_count")
-            col_display_name = str(
-                manifest.get("display_name")
-                or (
-                    f"{norm_model['name']} ({stage})"
-                    if norm_model["name"]
-                    else col_id
-                )
-            )
+            raw_parallelism = deployment["parallelism"]
+            serving_mode = str(deployment["serving_mode"])
+            accelerator_count = deployment["accelerator_count"]
+            col_display_name = f"{norm_model['name']} ({stage})" if norm_model["name"] else col_id
 
             col_ops_dir = col_dir / "operators"
             col_op_entries: list[dict[str, Any]] = []
@@ -488,17 +448,15 @@ def _extract_v2(
                         else {}
                     )
                     raw_weight = scoring.get("operator_weight")
-                    if raw_weight is None:
-                        raw_weight = metadata.get("weight")
                     weight = (
                         float(raw_weight)
                         if isinstance(raw_weight, (int, float))
                         and not isinstance(raw_weight, bool)
                         else 0.0
                     )
-                    family = str(metadata.get("operator_family") or "other")
-                    display_name = str(metadata.get("display_name") or op_id)
-                    description = str(metadata.get("description") or "")
+                    family = str(metadata["operator_family"])
+                    display_name = str(metadata["display_name"])
+                    description = str(metadata["description"])
                     origin = (
                         metadata.get("origin")
                         if isinstance(metadata.get("origin"), dict)
@@ -506,15 +464,12 @@ def _extract_v2(
                     )
                     engine = str(
                         origin.get("framework")
-                        or origin.get("engine")
                         or norm_runtime["engine"]
                         or "unknown"
                     )
                     orig_mod = str(origin.get("module") or "").strip()
                     orig_sym = str(origin.get("symbol") or "").strip()
-                    if origin.get("entrypoint"):
-                        entrypoint = str(origin["entrypoint"])
-                    elif orig_mod and orig_sym:
+                    if orig_mod and orig_sym:
                         entrypoint = f"{orig_mod}.{orig_sym}"
                     else:
                         entrypoint = orig_sym or orig_mod
@@ -763,7 +718,7 @@ def _extract_v2(
             "dsls": 4,
             "hardware": len(hardware_configs),
             "prod_perf_shapes": total_prod_perf_shapes,
-            "traces_profiled": total_traffic_samples,
+            "traces_profiled": 0,
         },
         "collections": collections_out,
         "operators": operators_out,

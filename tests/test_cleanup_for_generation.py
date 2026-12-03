@@ -227,3 +227,19 @@ def test_main_refuses_symlinked_kept_visible_path(tmp_path: Path, monkeypatch) -
     monkeypatch.setattr(clean, "REPO_ROOT", repo)
     with pytest.raises(RuntimeError, match="symlink"):
         clean.main()
+    # .git must be removed BEFORE the walk so an aborted cleanup fails closed.
+    assert not (repo / ".git").exists(), ".git must not survive an aborted cleanup"
+
+
+def test_main_strips_nested_git_under_prompt(tmp_path: Path, monkeypatch) -> None:
+    repo = tmp_path / "repo"
+    _make_fake_repo(repo)
+    nested_git = repo / "prompt/vendored/.git/config"
+    _write(nested_git, "[core]\n")
+    assert is_kept(Path("prompt/vendored/.git/config")) is False
+
+    monkeypatch.setattr(clean, "REPO_ROOT", repo)
+    clean.main()
+
+    assert not (repo / "prompt/vendored/.git").exists()
+    assert not nested_git.exists()

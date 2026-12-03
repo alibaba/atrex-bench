@@ -22,7 +22,7 @@ import tempfile
 import threading
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1192,17 +1192,21 @@ def _build_environment(
     return env
 
 
-def _build_kernel(reference_dir: Path) -> dict[str, object]:
+def _build_kernel(
+    reference_dir: Path,
+    *,
+    selected_shape_ids: Sequence[str] | None = None,
+) -> dict[str, object]:
     """Build the kernel block from metadata.json + resolved bundle."""
     bundle = resolve_reference_bundle(reference_dir=reference_dir, require_files=False)
     metadata = _load_metadata_json(reference_dir)
     if bundle.is_v2:
         return {
             "name": bundle.operator_id,
-            "id": metadata.get("id") or bundle.display_id,
+            "id": bundle.display_id,
             "collection": bundle.collection_id,
             "operator": bundle.operator_id,
-            "dtype": resolve_metadata_dtype(metadata),
+            "dtype": resolve_metadata_dtype(metadata, shape_ids=selected_shape_ids),
         }
     return {
         "name": reference_dir.name,
@@ -1623,7 +1627,7 @@ def _build_eval_payload(
     """Build a payload that matches docs/data_schema.md §七."""
     dsl = infer_target_dsl(candidate_path) if candidate_path is not None else "unknown"
     payload: dict[str, object] = {
-        "kernel": _build_kernel(reference_dir),
+        "kernel": _build_kernel(reference_dir, selected_shape_ids=list(correctness_per_shape)),
         "dsl": dsl,
         "eval_mode": eval_mode,
         "eval_id": eval_id,
@@ -1683,45 +1687,30 @@ def _archive_bundle(input_path: Path, reference_dir: Path, artifact_dir: Path) -
     _archive_reference_bundle(reference_dir, artifact_dir)
 
 
-def _archive_reference_bundle(reference_dir: Path, artifact_dir: Path) -> None:
-    """Copy resolved V2 or V1 reference files into artifact_dir."""
-    bundle = resolve_reference_bundle(reference_dir=reference_dir, require_files=False)
-    files_to_copy = dict(bundle.required_eval_files())
-    if bundle.is_v2:
-        if bundle.collection_path is not None:
-            files_to_copy["collection.json"] = bundle.collection_path
-        if bundle.shape_range_path is not None:
-            files_to_copy["shape_range.json"] = bundle.shape_range_path
-    for filename, source in files_to_copy.items():
-        if source.is_file():
-            shutil.copy2(source, artifact_dir / filename)
-
-
-def _stage_abba_reference_bundle(reference_dir: Path, artifact_dir: Path) -> Path:
-    """Return an immutable staged reference_dir for ABBA leg executions.
-
-    V1 bundles are already staged directly in ``artifact_dir``. V2 bundles are
-    also snapshotted into a mini V2 tree under ``artifact_dir/_staged_v2`` so
-    every ABBA leg preserves V2 layout detection, ``kernel`` metadata, and
-    ``source_hashes`` provenance.
-    """
+def _stage_v2_reference_tree(
+    reference_dir: Path,
+    artifact_dir: Path,
+    *,
+    subdir: str = "reference_v2",
+) -> Path:
+    """Snapshot a V2 bundle into a self-contained replayable mini V2 tree under *artifact_dir*."""
     bundle = resolve_reference_bundle(reference_dir=reference_dir, require_files=False)
     if not bundle.is_v2:
         return artifact_dir
     if not bundle.collection_id:
         raise ValueError(f"Resolved V2 bundle missing collection_id: {reference_dir}")
-    staged_root = (artifact_dir / "_staged_v2").resolve()
+    staged_root = (artifact_dir / subdir).resolve()
     staged_op_dir = staged_root / "operators" / bundle.operator_id
     staged_collection_dir = staged_root / "collections" / bundle.collection_id
     staged_appearance_dir = staged_collection_dir / "operators" / bundle.operator_id
     if not staged_appearance_dir.resolve().is_relative_to(staged_root):
-        raise ValueError(f"Staged ABBA appearance path escapes {staged_root}")
+        raise ValueError(f"Staged V2 appearance path escapes {staged_root}")
     staged_op_dir.mkdir(parents=True, exist_ok=True)
     staged_appearance_dir.mkdir(parents=True, exist_ok=True)
 
     def _copy_safe(src: Path, dst: Path) -> None:
         if src.is_symlink():
-            raise ValueError(f"Refusing to stage symlinked ABBA reference file: {src}")
+            raise ValueError(f"Refusing to stage symlinked V2 reference file: {src}")
         shutil.copy2(src, dst)
 
     if bundle.reference_path.is_file():
@@ -1739,6 +1728,32 @@ def _stage_abba_reference_bundle(reference_dir: Path, artifact_dir: Path) -> Pat
         if source is not None and source.is_file():
             _copy_safe(source, staged_appearance_dir / source.name)
     return staged_appearance_dir
+
+
+def _archive_reference_bundle(reference_dir: Path, artifact_dir: Path) -> None:
+    """Copy resolved V2 or V1 reference files into artifact_dir.
+
+    For V2 bundles, also materializes a replayable mini V2 tree under
+    ``artifact_dir/reference_v2/`` so archived evaluations can be re-executed
+    standalone after the original dataset tree is unavailable.
+    """
+    bundle = resolve_reference_bundle(reference_dir=reference_dir, require_files=False)
+    files_to_copy = dict(bundle.required_eval_files())
+    if bundle.is_v2:
+        if bundle.collection_path is not None:
+            files_to_copy["collection.json"] = bundle.collection_path
+        if bundle.shape_range_path is not None:
+            files_to_copy["shape_range.json"] = bundle.shape_range_path
+    for filename, source in files_to_copy.items():
+        if source.is_file():
+            shutil.copy2(source, artifact_dir / filename)
+    if bundle.is_v2:
+        _stage_v2_reference_tree(reference_dir, artifact_dir, subdir="reference_v2")
+
+
+def _stage_abba_reference_bundle(reference_dir: Path, artifact_dir: Path) -> Path:
+    """Return an immutable staged reference_dir for ABBA leg executions."""
+    return _stage_v2_reference_tree(reference_dir, artifact_dir, subdir="_staged_v2")
 
 
 def _manifest_file_entry(path: Path) -> dict[str, object]:
@@ -1767,6 +1782,16 @@ def _write_staging_manifest(
     for filename, path in manifest_sources.items():
         if path.is_file():
             reference_files[filename] = _manifest_file_entry(path)
+    archived_reference_dir = (
+        artifact_dir
+        / "reference_v2"
+        / "collections"
+        / bundle.collection_id
+        / "operators"
+        / bundle.operator_id
+        if bundle.is_v2 and bundle.collection_id
+        else artifact_dir
+    )
     manifest = {
         "candidate": (
             _manifest_file_entry(candidate_path)
@@ -1774,6 +1799,7 @@ def _write_staging_manifest(
             else None
         ),
         "reference_dir": str(reference_dir),
+        "archived_reference_dir": str(archived_reference_dir),
         "reference_files": reference_files,
         "runner_config": runner_config,
         "environment": environment,
@@ -3359,8 +3385,9 @@ def _build_abba_payload(
         "candidate": aggregate.get("candidate") if aggregate is not None else None,
         "comparison": aggregate.get("comparison") if aggregate is not None else None,
     }
+    abba_shape_ids = _shape_ids(reference_dir, runner_config.get("shape_ids"))
     return {
-        "kernel": _build_kernel(reference_dir),
+        "kernel": _build_kernel(reference_dir, selected_shape_ids=abba_shape_ids),
         "dsl": infer_target_dsl(candidate_path),
         "eval_mode": _ABBA_EVAL_MODE,
         "eval_id": eval_id,
@@ -3375,7 +3402,7 @@ def _build_abba_payload(
         "abba": abba,
         "shape_selection": build_shape_selection(
             reference_dir, candidate_path, runner_config,
-            _shape_ids(reference_dir, runner_config.get("shape_ids")),
+            abba_shape_ids,
             baseline_path=baseline_path,
         ),
         "error": aggregate_error,
@@ -4913,6 +4940,11 @@ def main() -> None:
             "(or specify collection + operator)."
         )
     else:
+        if args.data_dir is not None:
+            raise SystemExit(
+                "data_dir cannot be combined with reference_dir "
+                "(it only applies with collection + operator)."
+            )
         try:
             resolved_bundle = resolve_reference_bundle(
                 reference_dir=args.reference_dir,

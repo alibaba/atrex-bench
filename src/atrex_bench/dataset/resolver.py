@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+import warnings
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -134,9 +135,46 @@ def is_v2_appearance_dir(path: Path) -> bool:
     ).is_file()
 
 
+def _has_v1_operator_dirs(data_root: Path) -> list[Path]:
+    if not data_root.is_dir():
+        return []
+    return sorted(
+        entry
+        for entry in data_root.iterdir()
+        if entry.is_dir()
+        and entry.name not in {"operators", "collections"}
+        and (entry / "reference.py").is_file()
+        and (entry / "shapes.json").is_file()
+    )
+
+
 def detect_dataset_layout(data_root: Path) -> DatasetLayout:
-    """Detect whether *data_root* uses V2 (``operators/`` + ``collections/``) or V1 flat dirs."""
-    if (data_root / "collections").is_dir() or (data_root / "operators").is_dir():
+    """Detect whether *data_root* uses V2 (``operators/`` + ``collections/``) or V1 flat dirs.
+
+    Requires a positive V2 marker (populated ``collections/*/collection.json`` or
+    ``collections/*/operators/*/shape_cases.json``, or a clean empty V2 skeleton
+    with both ``operators/`` and ``collections/`` and no V1-shaped operator dirs)
+    so a V1 root containing a stray ``operators/`` subdir is never misclassified.
+    """
+    collections_dir = data_root / "collections"
+    operators_dir = data_root / "operators"
+    v1_dirs = _has_v1_operator_dirs(data_root)
+    has_populated_v2 = collections_dir.is_dir() and (
+        any(collections_dir.glob("*/collection.json"))
+        or any(collections_dir.glob("*/operators/*/shape_cases.json"))
+    )
+    if has_populated_v2:
+        if v1_dirs:
+            warnings.warn(
+                f"Mixed dataset root {data_root} contains both V2 collections and "
+                f"{len(v1_dirs)} V1 operator dir(s) ({v1_dirs[0].name}, ...); treating as V2.",
+                UserWarning,
+                stacklevel=2,
+            )
+        return "v2"
+    if v1_dirs:
+        return "v1"
+    if operators_dir.is_dir() and collections_dir.is_dir():
         return "v2"
     return "v1"
 
@@ -203,11 +241,16 @@ def resolve_reference_bundle(
     else:
         if reference_dir is None:
             raise ValueError("Either reference_dir or (collection, operator) must be provided")
-        _reject_symlink(reference_dir)
+        if data_dir is not None:
+            raise ValueError(
+                "data_dir cannot be combined with reference_dir "
+                "(it only applies with collection + operator)"
+            )
         resolved = reference_dir.resolve()
         if require_files and not resolved.is_dir():
             raise FileNotFoundError(f"Reference directory not found: {reference_dir}")
         if is_v2_appearance_dir(resolved):
+            _reject_symlink(reference_dir)
             collection_dir = resolved.parents[1]
             data_root = resolved.parents[3]
             collection_name = _validate_single_segment(collection_dir.name, "collection")
@@ -251,19 +294,19 @@ def resolve_reference_bundle(
                 ),
             )
 
-    containment_root = bundle.data_root if bundle.is_v2 else bundle.reference_dir
-    for candidate_file in (
-        bundle.reference_path,
-        bundle.input_path,
-        bundle.shapes_path,
-        bundle.shape_range_path,
-        bundle.metadata_path,
-        bundle.roofline_path,
-        bundle.collection_path,
-        bundle.solution_path,
-    ):
-        if candidate_file is not None:
-            _reject_symlink(candidate_file, containment_root)
+    if bundle.is_v2:
+        for candidate_file in (
+            bundle.reference_path,
+            bundle.input_path,
+            bundle.shapes_path,
+            bundle.shape_range_path,
+            bundle.metadata_path,
+            bundle.roofline_path,
+            bundle.collection_path,
+            bundle.solution_path,
+        ):
+            if candidate_file is not None:
+                _reject_symlink(candidate_file, bundle.data_root)
 
     if require_files:
         for path in bundle.required_eval_files().values():
@@ -334,12 +377,14 @@ def resolve_metadata_dtype(
     metadata: Mapping[str, Any],
     *,
     shape_id: str | None = None,
+    shape_ids: Iterable[str] | None = None,
 ) -> str | None:
     """Resolve a primary compute dtype from either V1 or V2 metadata.json.
 
-    When *shape_id* is provided, per-case ``cases[shape_id].dtype_compute``
-    takes precedence over top-level ``dtype`` so mixed-precision V2 operators
-    resolve accurately per shape.
+    When *shape_id* (or a single-element *shape_ids*) is provided, per-case
+    ``cases[shape_id].dtype_compute`` takes precedence over top-level ``dtype``.
+    When multiple selected cases disagree on ``dtype_compute``, returns
+    ``"mixed"`` instead of synthesizing a joined non-dtype label.
     """
     cases = metadata.get("cases")
     if (
@@ -350,6 +395,18 @@ def resolve_metadata_dtype(
         case_dtype = cases[shape_id].get("dtype_compute")
         if isinstance(case_dtype, str) and case_dtype.strip():
             return case_dtype.strip()
+    if shape_ids is not None and isinstance(cases, Mapping):
+        selected_dtypes = {
+            row["dtype_compute"].strip()
+            for sid in shape_ids
+            if isinstance((row := cases.get(sid)), Mapping)
+            and isinstance(row.get("dtype_compute"), str)
+            and row["dtype_compute"].strip()
+        }
+        if len(selected_dtypes) == 1:
+            return next(iter(selected_dtypes))
+        if len(selected_dtypes) > 1:
+            return "mixed"
     top_dtype = metadata.get("dtype")
     if isinstance(top_dtype, str) and top_dtype.strip():
         return top_dtype.strip()
@@ -363,8 +420,8 @@ def resolve_metadata_dtype(
         }
         if len(observed) == 1:
             return next(iter(observed))
-        if observed and shape_id is None:
-            return "+".join(sorted(observed))
+        if len(observed) > 1 and shape_id is None:
+            return "mixed"
     return None
 
 

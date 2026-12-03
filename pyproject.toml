@@ -25,6 +25,7 @@ gpu = [
 ]
 dev = [
     "cloudpickle>=2.2",
+    "jsonschema>=4.20",
     "pytest",
     "ruff",
 ]

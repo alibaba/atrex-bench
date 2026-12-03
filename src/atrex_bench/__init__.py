@@ -12,6 +12,9 @@ __all__ = [
     "resolve_reference_bundle",
 ]
 
+# scripts/cleanup_for_generation.py deletes validation, sdk, and shards in
+# stripped generation checkouts so agents cannot access evaluation tooling;
+# guard only those first-party modules while letting missing dependencies fail.
 try:
     from atrex_bench.dataset.validation import (
         ValidationError as ValidationError,
@@ -23,7 +26,7 @@ try:
         validate_dataset as validate_dataset,
     )
 except ModuleNotFoundError as _exc:
-    if _exc.name not in {"atrex_bench.dataset.validation", "yaml"}:
+    if _exc.name != "atrex_bench.dataset.validation":
         raise
 else:
     __all__.extend(["ValidationError", "ValidationSummary", "validate_dataset"])

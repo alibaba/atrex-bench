@@ -8,6 +8,10 @@ The legacy V1 layout placed all files for an operator in a single flat directory
 
 V2 separates reusable **Operator** semantics from deployment-scoped **Collection** workloads:
 
+![V2 Operator + Collection architecture, anti-leak boundary, and failure paths](diagrams/v2-architecture-and-isolation.png)
+
+*(Editable Graphviz source: [`docs/diagrams/v2-architecture-and-isolation.dot`](diagrams/v2-architecture-and-isolation.dot).)*
+
 ```text
 data/
 ├── operators/
@@ -31,6 +35,7 @@ data/
 - **`operator_id`**: Must match `^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$` (lower-snake-case, no leading digits or consecutive underscores). Encode semantic distinctions (such as primary precision or fused variant) in the ID when `reference.py` differs (e.g., `rms_norm_bf16`, `silu_and_mul_bf16`). Every operator in `data/operators/` must be referenced by at least one collection appearance (no unused orphans).
 - **`collection_id`**: Must match `^[a-z0-9]+(?:_[a-z0-9]+)+$` (underscore-separated segments, at least two segments; legacy `collection-<12-hex>` directory names are rejected in favor of descriptive IDs). Recommended convention: `<model>_<hardware>_<precision>_<parallelism>_<stage>` (e.g., `demo_llm_h20_bf16_tp2_prefill`).
 - **`shape_id`**: Keys in `shape_cases.json`, `metadata.json -> cases`, and `roofline.json -> shapes` must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`.
+  - **Downstream compatibility note**: While the V2 schema allows nonnumeric string IDs (such as `"decode-1"`), some downstream request validators and gateways require shape keys and selected `shape_ids` to parse as non-negative integers. Use numeric string IDs (`"0"`, `"1"`, ...) when targeting integer-keyed downstream systems, or apply a deterministic sorted-ID mapping before forwarding requests.
 - **Canonical content ID**: `atrex_bench.dataset.collection_content_id(manifest)` computes a deterministic `collection-<12-hex>` content hash from canonical JSON (`canonical_json` / `canonical_sha256`) of a `collection.json` manifest.
 
 ## 3. File Contracts
@@ -60,7 +65,7 @@ Declares the reachable input domain that a generated kernel must handle (no top-
     - Array/string constraints: optional `"length"` (exact `int` or `{"min": ..., "max": ...}`), `"min_length"`, `"max_length"`, `"items"` (`value_spec`), `"positions"` (list of per-index `value_spec`)
     - Object constraints: optional `"properties"` (`{key: value_spec}`), `"required"` (list of required key strings)
   - Nested mapping spec: plain object without `"type"` or `"one_of"` keys whose values are `value_spec`
-- `cross_field_invariants` are evaluated by a bounded recursive AST evaluator (max length 512 chars, max 128 AST nodes, max depth 16, max collection size 10,000) supporting boolean ops (`and`, `or`, `not`), comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `not in`), numeric-only arithmetic (`+`, `-`, `*`, `//`, `%`, unary `-`), constant/negative indexing (`dims[-1]`), and built-ins `len`, `max`, `min`, `sum`, `set`, `sorted`. Arbitrary calls, attribute access, sequence multiplication, string formatting, and imports are rejected.
+- `cross_field_invariants` are evaluated by a bounded recursive AST evaluator (max length 512 chars, max 128 AST nodes, max depth 16; collection size limit 10,000 enforced on allocating built-ins `set` and `sorted`) supporting boolean ops (`and`, `or`, `not`), comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `not in`), numeric-only arithmetic (`+`, `-`, `*`, `//`, `%`, unary `-`), constant/negative indexing (`dims[-1]`), and built-ins `len`, `max`, `min`, `sum`, `set`, `sorted`. Arbitrary calls, attribute access, `**` exponentiation, sequence multiplication, string formatting, and imports are rejected.
 
 ### 3.4 `shape_cases.json` (Hidden from Generation Agents — Schema: [`schemas/shape_cases.schema.json`](../schemas/shape_cases.schema.json))
 - Top-level JSON object keyed by `shape_id` strings (`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`, e.g., `"0"`, `"1"`).
@@ -117,14 +122,14 @@ python scripts/validate_dataset.py --data-dir data --allow-empty
 atrex-validate-dataset --data-dir tests/fixtures/v2_dataset
 ```
 
-Checks performed:
+Checks performed by `validate_dataset`:
 1. Directory structure (rejecting stray files under `operators/`, `collections/`, or `collections/<cid>/operators/`) and ID regexes (`operator_id`, `collection_id`, `shape_id`).
 2. Required files (`operators/<op>/reference.py` only, collection-scoped `input.py` + JSON files) and zero unused shared operators.
-3. Strict schema conformance for `collection.json`, `shape_range.json`, `shape_cases.json`, `metadata.json`, and `roofline.json`.
-4. Exact shape ID alignment across `shape_cases.json`, `metadata.json.cases`, and `roofline.json.shapes`, plus duplicate case rejection.
+3. Structural and field-level checks aligned with `schemas/*.schema.json` for `collection.json`, `shape_range.json`, `shape_cases.json`, `metadata.json`, and `roofline.json` (plus `jsonschema.Draft202012Validator` cross-checks enforced in `tests/test_dataset_v2.py`).
+4. Exact shape ID alignment across `shape_cases.json`, `metadata.json.cases`, and `roofline.json.shapes`, plus canonical duplicate-case rejection (treating integral numeric twins like `16` and `16.0` as duplicates).
 5. Every `shape_cases.json` entry satisfies `shape_range.json` ranges/sets and bounded AST `cross_field_invariants`.
-6. AST contract checks on `reference.py` (`class Model`, `forward` signature), `input.py` (`_make_inputs`), `benchmark_contract.mutates_inputs`, and optional `solution.py`.
-7. Hardware profile existence check (`configs/hardware/*.yaml`, failing explicitly if `hardware_dir` is missing) and private path/IP/URL leak rejection across `collection.json`, `metadata.json`, `shape_cases.json`, and `shape_range.json` (while permitting public `https://` URLs in `metadata.json -> cases[*].input_artifact.url`).
+6. Fail-closed AST contract checks on `reference.py` (`class Model`, `forward` signature, in-place / container / `del` / 1-hop local helper mutations), `input.py` (statically resolvable `_make_inputs` return keys), `benchmark_contract.mutates_inputs`, and optional `solution.py`.
+7. Hardware profile existence check (`configs/hardware/*.{yaml,yml}`, failing explicitly on missing `hardware_dir` or invalid profile YAML) and private path/IP/URL leak rejection across `collection.json`, `metadata.json`, `shape_cases.json`, and `shape_range.json` (permitting safe public `https://` URLs while rejecting private/RFC1918/IPv6/loopback IPs, local paths, UNC paths, and corporate hostnames even in query strings).
 
 ## 5. Archiving Legacy V1 (`v0.1.0`)
 

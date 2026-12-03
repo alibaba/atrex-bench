@@ -22,9 +22,11 @@
     },
     "cross_field_invariants": {
       "type": "array",
+      "description": "Boolean Python expressions evaluated by a bounded AST evaluator (max length 512 chars, max 128 AST nodes, max depth 16) supporting boolean ops (and/or/not), comparisons (==, !=, <, <=, >, >=, in, not in), numeric arithmetic (+, -, *, //, %, unary -), constant/negative subscripts, and built-ins len/max/min/sum/set/sorted.",
       "items": {
         "type": "string",
-        "minLength": 1
+        "minLength": 1,
+        "maxLength": 512
       }
     }
   },

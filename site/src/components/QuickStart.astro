@@ -47,7 +47,7 @@ import { siteConfig } from '../config';
           Strip hidden files on a dedicated clone with cleanup_for_generation.py before running an LLM CLI against reference.py, input.py, and shape_range.json.
         </p>
         <pre class="code-block"><code># On a dedicated generation-only clone (destructive — strips shape_cases.json &amp; .git):
-python scripts/cleanup_for_generation.py
+python scripts/cleanup_for_generation.py &amp;&amp; \
 python scripts/run_generate.py \
   --collection &lt;collection_id&gt; \
   --operator &lt;operator_id&gt; \

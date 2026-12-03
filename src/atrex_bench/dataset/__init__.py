@@ -18,6 +18,9 @@ __all__ = [
     "resolve_reference_bundle",
 ]
 
+# scripts/cleanup_for_generation.py deletes dataset/validation.py in stripped
+# generation checkouts; guard only that module so missing runtime dependencies
+# (such as PyYAML) fail loudly.
 try:
     from atrex_bench.dataset.validation import (
         COLLECTION_ID_RE as COLLECTION_ID_RE,
@@ -44,7 +47,7 @@ try:
         validate_dataset as validate_dataset,
     )
 except ModuleNotFoundError as _exc:
-    if _exc.name not in {"atrex_bench.dataset.validation", "yaml"}:
+    if _exc.name != "atrex_bench.dataset.validation":
         raise
 else:
     __all__.extend(

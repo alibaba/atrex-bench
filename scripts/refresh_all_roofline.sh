@@ -159,7 +159,9 @@ def _shape_dtype(op_dir: Path, shape_id: str) -> str:
         dtype = metadata.get("dtype")
         if isinstance(dtype, str) and dtype.strip():
             return dtype.strip()
-    return "bf16"
+    raise ValueError(
+        f"{op_dir}: shape {shape_id!r} missing dtype_compute/dtype in metadata.json"
+    )
 
 
 def _dtype_size(dtype: str) -> int:
@@ -321,7 +323,7 @@ for op in ${ops[@]+"${ops[@]}"}; do
   start_ts=$(date +%s)
   printf '===== [%d/%d] %s =====\n' "$i" "$total" "$display_name" | tee -a "$LOG_FILE"
 
-  if [[ "$op_name" == "unified_attention" ]]; then
+  if [[ "$op_name" == "unified_attention" || "$op_name" == unified_attention_* ]]; then
     refresh_unified_attention_actual_wq "$op_trimmed" 2>&1 | tee -a "$LOG_FILE"
     prep_rc=${PIPESTATUS[0]}
     if [[ $prep_rc -eq 0 ]]; then

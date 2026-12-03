@@ -445,17 +445,45 @@ def _workspace_relative_stage_path(source_path: Path) -> Path:
         return Path("external").joinpath(*cleaned_parts)
 
 
+_FORBIDDEN_STAGE_FILENAMES: frozenset[str] = frozenset(
+    {
+        "shape_cases.json",
+        "shapes.json",
+        "collection.json",
+        "metadata.json",
+        "roofline.json",
+        "solution.py",
+    }
+)
+_FORBIDDEN_STAGE_DIR_NAMES: frozenset[str] = frozenset({".git"})
+
+
 def _assert_not_symlink(path: Path, label: str) -> None:
     if path.is_symlink():
         raise ValueError(f"Refusing to stage symlinked {label}: {path}")
 
 
+def _assert_allowed_stage_path(path: Path) -> None:
+    if any(part in _FORBIDDEN_STAGE_DIR_NAMES for part in path.parts):
+        raise ValueError(f"Refusing to stage restricted directory via stage_paths: {path}")
+    if path.name in _FORBIDDEN_STAGE_FILENAMES:
+        raise ValueError(f"Refusing to stage hidden benchmark file via stage_paths: {path}")
+
+
 def _copy_stage_entry(source_path: Path, destination_path: Path) -> None:
-    """Copy a whitelist-staged file or directory into the temp workspace."""
+    """Copy a whitelist-staged file or directory into the temp workspace.
+
+    Fails closed if *source_path* or any nested entry is a symlink, a `.git`
+    directory, or a hidden benchmark artifact (`shape_cases.json`,
+    `shapes.json`, `collection.json`, `metadata.json`, `roofline.json`,
+    `solution.py`).
+    """
     _assert_not_symlink(source_path, "stage entry")
+    _assert_allowed_stage_path(source_path)
     if source_path.is_dir():
         for entry in source_path.rglob("*"):
             _assert_not_symlink(entry, "stage entry")
+            _assert_allowed_stage_path(entry)
         destination_path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(source_path, destination_path, symlinks=False)
         return

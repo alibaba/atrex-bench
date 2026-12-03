@@ -527,10 +527,27 @@ def _check_operator(
         if collection_path.is_file():
             try:
                 loaded_manifest = _load_json(collection_path)
+            except (OSError, json.JSONDecodeError, ValueError) as exc:
+                issues.append(
+                    Issue(
+                        severity="ERROR",
+                        code="INVALID_COLLECTION_MANIFEST",
+                        operator=operator,
+                        message=f"failed to load {collection_path.name}: {exc}",
+                    )
+                )
+            else:
                 if isinstance(loaded_manifest, dict):
                     collection_manifest = loaded_manifest
-            except Exception:
-                collection_manifest = None
+                else:
+                    issues.append(
+                        Issue(
+                            severity="ERROR",
+                            code="INVALID_COLLECTION_MANIFEST",
+                            operator=operator,
+                            message=f"{collection_path.name} must contain a JSON object",
+                        )
+                    )
     else:
         operator = op_dir.name
     required = {
@@ -680,6 +697,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sol-abs-tol-ms", type=float, default=1e-9)
     parser.add_argument("--sol-rel-tol", type=float, default=1e-6)
     parser.add_argument("--warnings-as-errors", action="store_true")
+    parser.add_argument(
+        "--allow-empty",
+        action="store_true",
+        help="Allow an empty V2 dataset root (no collections/operators) to pass with exit code 0.",
+    )
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--max-issues", type=int, default=120, help="0 means no limit.")
     parser.add_argument("--format", choices=("text", "json"), default="text")
@@ -705,10 +727,13 @@ def main(argv: list[str] | None = None) -> int:
 
     op_dirs, layout = _operator_dirs(args.data_root, args.operators, args.collections)
     if not op_dirs:
-        if layout == "v2" and not args.operators and not args.collections:
+        if args.allow_empty and layout == "v2" and not args.operators and not args.collections:
             pass
         else:
-            parser.error(f"No operator directories found under {args.data_root}")
+            parser.error(
+                f"No operator directories found under {args.data_root} "
+                "(pass --allow-empty to permit an empty V2 skeleton)"
+            )
     for op_dir in op_dirs:
         _check_operator(
             op_dir=op_dir,

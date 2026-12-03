@@ -135,11 +135,11 @@ and **strip those files in place** before generating; evaluation uses its own fr
 `git clone` the repo, run the cleanup script, then generate:
 
 ```bash
+set -euo pipefail
 git clone https://github.com/alibaba/atrex-bench.git && cd atrex-bench
 source /opt/venv/bin/activate                    # activate the bundled venv (ROCm image)
-python scripts/cleanup_for_generation.py        # strip the answer files in place
-pip install -e . --no-deps --no-build-isolation  # deps already ship in the image
-
+python scripts/cleanup_for_generation.py && \
+pip install -e . --no-deps --no-build-isolation && \
 python scripts/run_generate.py \
   --collection <collection_id> \
   --operator <operator_id> \
@@ -360,18 +360,32 @@ Validate a V2 dataset and its roofline cache:
 # For a populated V2 dataset (pass --allow-empty on the empty skeleton before collections are published)
 python scripts/validate_dataset.py --data-dir data --allow-empty
 python scripts/validate_dataset.py --data-dir tests/fixtures/v2_dataset
-python scripts/static_roofline_check.py --data-root data
+python scripts/static_roofline_check.py --data-root data --allow-empty
+python scripts/static_roofline_check.py --data-root tests/fixtures/v2_dataset
 ```
 
 ## Datasets & Legacy V1 Archive
 
 Curated V2 production benchmark collections are published under `data/collections/` and
-`data/operators/` in incremental dataset releases. For local testing and CI, a complete synthetic
-V2 dataset is bundled at `tests/fixtures/v2_dataset/`.
+`data/operators/` in incremental dataset releases. Until the first V2 collection lands on `main`,
+`data/` ships as an empty validated V2 skeleton; for local V2 end-to-end testing and CI, use the
+bundled synthetic V2 dataset at `tests/fixtures/v2_dataset/`.
 
 The initial **30** flat-layout V1 operators (`atrex_001`–`atrex_030`) are preserved unmodified
 under the immutable [`v0.1.0`](https://github.com/alibaba/atrex-bench/releases/tag/v0.1.0)
-release tag. The evaluator remains backward-compatible with V1 `--reference-dir` bundles.
+release tag. Downstream callers that expect legacy flat `data/<op>/{reference.py,input.py,shapes.json}`
+directories can retrieve the pinned V1 corpus directly:
+
+```bash
+# Option 1: shallow clone pinned to v0.1.0
+git clone --branch v0.1.0 --depth 1 https://github.com/alibaba/atrex-bench.git atrex-bench-v0.1.0
+
+# Option 2: export only the V1 data/ tree from an existing clone
+git fetch origin tag v0.1.0
+mkdir -p /tmp/atrex-v1 && git archive v0.1.0 data | tar -x -C /tmp/atrex-v1
+```
+
+The evaluator remains backward-compatible with V1 `--reference-dir` bundles.
 
 When adding or updating collection data, keep `shape_range.json`, `shape_cases.json`,
 `metadata.json`, and `roofline.json` aligned, refresh `SOL_time_ms` through

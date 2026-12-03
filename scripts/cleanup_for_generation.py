@@ -51,6 +51,8 @@ KEEP_V2_APPEARANCE_FILES = {"input.py", "shape_range.json"}
 def is_kept(rel: Path) -> bool:
     """Whether a repo-relative file path is part of the agent-visible surface."""
     parts = rel.parts
+    if ".git" in parts:
+        return False
     if rel.as_posix() in KEEP_FILES:
         return True
     if parts and parts[0] == "prompt":
@@ -77,13 +79,38 @@ def is_kept(rel: Path) -> bool:
     )
 
 
+def _remove_git_entry(git_entry: Path) -> None:
+    """Unconditionally remove a .git directory, worktree file, or symlink."""
+    if git_entry.is_symlink() or git_entry.is_file():
+        git_entry.unlink()
+    elif git_entry.is_dir():
+        shutil.rmtree(git_entry)
+    if git_entry.exists() or git_entry.is_symlink():
+        raise RuntimeError(f"Failed to remove .git entry: {git_entry}")
+
+
 def main() -> None:
+    # Drop top-level git history FIRST so any subsequent abort during the
+    # directory walk fails closed — deleted answer files can never be recovered
+    # via `git show` / `git checkout`.
+    _remove_git_entry(REPO_ROOT / ".git")
+
     deleted = kept = 0
     # Deepest paths first so directories are empty by the time we reach them.
     for path in sorted(REPO_ROOT.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+        if not path.exists() and not path.is_symlink():
+            continue
         rel = path.relative_to(REPO_ROOT)
-        if parts_has_git(rel):
-            continue  # .git is removed wholesale below
+        if ".git" in rel.parts:
+            if path.name == ".git":
+                _remove_git_entry(path)
+                deleted += 1
+            elif path.is_symlink() or path.is_file():
+                path.unlink()
+                deleted += 1
+            elif path.is_dir() and not any(path.iterdir()):
+                path.rmdir()
+            continue
         if path.is_symlink():
             if is_kept(rel):
                 raise RuntimeError(f"Refusing to keep symlinked visible file: {rel}")
@@ -98,20 +125,11 @@ def main() -> None:
             path.unlink()
             deleted += 1
 
-    # Drop git history (directory, worktree file, or symlink) so deleted files
-    # cannot be recovered with `git checkout` / `git show`.
-    git_entry = REPO_ROOT / ".git"
-    if git_entry.is_symlink() or git_entry.is_file():
-        git_entry.unlink()
-    elif git_entry.is_dir():
-        shutil.rmtree(git_entry)
-    if git_entry.exists() or git_entry.is_symlink():
-        raise RuntimeError(f"Failed to remove .git entry: {git_entry}")
     print(f"cleanup: kept {kept} agent-visible files, deleted {deleted} files + .git/")
 
 
 def parts_has_git(rel: Path) -> bool:
-    return bool(rel.parts) and rel.parts[0] == ".git"
+    return ".git" in rel.parts
 
 
 if __name__ == "__main__":

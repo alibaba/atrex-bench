@@ -24,19 +24,24 @@ _LEGACY_CONTENT_DIR_RE = re.compile(r"^collection-[0-9a-f]{12}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _VALID_BOTTLENECKS = {"compute", "memory", "balanced", "no_compute", "communication"}
 _EMBEDDED_PRIVATE_RE = re.compile(
-    r"(?:^|[\s\"'(])(?:/(?:Users|home|root|etc|var|opt)/|~/|[A-Za-z]:[\\/])"
-    r"|alibaba-inc\.com|\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}"
-    r"|192\.168\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3}"
-    r"|127\.0\.0\.1)\b",
+    r"(?:^|[\s\"'(=,:;])(?:/(?:Users|home|root|etc|var|opt)/|~/|[A-Za-z]:[\\/])"
+    r"|\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9._$-]+"
+    r"|\b[a-z0-9.-]*alibaba-inc\.com\b"
+    r"|\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:internal|corp|lan|local)\b",
     re.IGNORECASE,
+)
+_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>)\]]+")
+_IPV4_CANDIDATE_RE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
+_IPV6_CANDIDATE_RE = re.compile(
+    r"(?<![0-9A-Fa-f:])([0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7})(?![0-9A-Fa-f:])"
 )
 _MAX_INVARIANT_LEN = 512
 _MAX_INVARIANT_NODES = 128
 _MAX_INVARIANT_DEPTH = 16
 _MAX_INVARIANT_COLLECTION = 10_000
+_MAX_JSON_DEPTH = 64
 
 _TOP_LEVEL_ALLOWED = {"operators", "collections", "README.md", ".gitkeep"}
-_OPERATOR_REQUIRED_FILES = {"reference.py"}
 _OPERATOR_ALLOWED_FILES = {"reference.py"}
 _COLLECTION_REQUIRED = {"collection.json", "operators"}
 _COLLECTION_ALLOWED = {"collection.json", "operators", "README.md"}
@@ -139,8 +144,23 @@ def canonical_json(value: object) -> bytes:
             separators=(",", ":"),
             sort_keys=True,
         ).encode("utf-8")
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
         raise ValueError(f"value is not canonical JSON: {exc}") from exc
+
+
+def _normalize_dedup_value(value: object, *, _depth: int = 0) -> object:
+    """Normalize integral floats (``16.0 -> 16``) so dedup matches ``_json_eq``."""
+    if _depth > _MAX_JSON_DEPTH:
+        raise ValueError("JSON nesting depth exceeds limit")
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        return int(value)
+    if isinstance(value, list):
+        return [_normalize_dedup_value(item, _depth=_depth + 1) for item in value]
+    if isinstance(value, Mapping):
+        return {k: _normalize_dedup_value(v, _depth=_depth + 1) for k, v in value.items()}
+    return value
 
 
 def canonical_sha256(value: object) -> str:
@@ -187,7 +207,7 @@ def _load_json_object(path: Path) -> dict[str, Any]:
         _fail("invalid_json", path, f"file is not valid UTF-8: {exc}")
     except OSError as exc:
         _fail("invalid_json", path, f"cannot read file: {exc}")
-    except (json.JSONDecodeError, ValueError) as exc:
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
         _fail("invalid_json", path, str(exc))
     if not isinstance(value, dict):
         _fail("invalid_json", path, "top-level value must be an object")
@@ -249,6 +269,26 @@ def _is_safe_public_https_url(value: str) -> bool:
     return False
 
 
+def _contains_private_ip(value: str) -> bool:
+    for pattern in (_IPV4_CANDIDATE_RE, _IPV6_CANDIDATE_RE):
+        for match in pattern.finditer(value):
+            token = match.group(1)
+            try:
+                addr = ipaddress.ip_address(token)
+            except ValueError:
+                continue
+            if (
+                addr.is_private
+                or addr.is_loopback
+                or addr.is_link_local
+                or addr.is_unspecified
+                or addr.is_reserved
+                or addr.is_multicast
+            ):
+                return True
+    return False
+
+
 def _reject_private_values(
     value: object,
     path: Path,
@@ -256,12 +296,19 @@ def _reject_private_values(
     *,
     allow_input_artifact_url: bool = False,
     _path_trail: tuple[str, ...] = (),
+    _depth: int = 0,
 ) -> None:
+    if _depth > _MAX_JSON_DEPTH:
+        _fail("invalid_json", path, f"{field or 'document'} exceeds max JSON nesting depth")
     if isinstance(value, Mapping):
         for key, child in value.items():
             key_str = str(key)
             _reject_private_values(
-                key_str, path, field or key_str, allow_input_artifact_url=False
+                key_str,
+                path,
+                field or key_str,
+                allow_input_artifact_url=False,
+                _depth=_depth + 1,
             )
             _reject_private_values(
                 child,
@@ -269,6 +316,7 @@ def _reject_private_values(
                 key_str,
                 allow_input_artifact_url=allow_input_artifact_url,
                 _path_trail=(*_path_trail, key_str),
+                _depth=_depth + 1,
             )
     elif isinstance(value, list):
         for child in value:
@@ -278,24 +326,27 @@ def _reject_private_values(
                 field,
                 allow_input_artifact_url=allow_input_artifact_url,
                 _path_trail=_path_trail,
+                _depth=_depth + 1,
             )
     elif isinstance(value, str):
-        in_artifact_url = (
-            allow_input_artifact_url
-            and len(_path_trail) == 4
-            and _path_trail[0] == "cases"
-            and _path_trail[2] == "input_artifact"
-            and _path_trail[3] == "url"
-        )
-        if in_artifact_url and _is_safe_public_https_url(value):
-            return
-        path_parts = value.replace("\\", "/").split("/")
+        # Every URL embedded in any string must be a safe public https:// URL.
+        urls = _URL_RE.findall(value)
+        has_unsafe_url = False
+        if "://" in value:
+            if not urls or any(not _is_safe_public_https_url(url) for url in urls):
+                has_unsafe_url = True
+        # Strip validated safe public URLs before path-segment traversal check,
+        # while always scanning the full original string for private IPs and
+        # corporate domains (catching leaks even inside URL query parameters).
+        non_url_text = _URL_RE.sub("", value) if (urls and not has_unsafe_url) else value
+        path_parts = non_url_text.replace("\\", "/").split("/")
         looks_private = (
-            value.startswith(("/", "~/"))
-            or "://" in value
+            has_unsafe_url
+            or value.startswith(("/", "~/"))
             or ".." in path_parts
             or re.match(r"^[A-Za-z]:[\\/]", value) is not None
             or _EMBEDDED_PRIVATE_RE.search(value) is not None
+            or _contains_private_ip(value)
         )
         if looks_private:
             _fail(
@@ -308,7 +359,7 @@ def _reject_private_values(
 def _python_tree(path: Path) -> ast.Module:
     try:
         return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    except (OSError, UnicodeError, SyntaxError) as exc:
+    except (OSError, UnicodeError, SyntaxError, MemoryError, RecursionError) as exc:
         _fail("invalid_operator_source", path, str(exc))
 
 
@@ -342,16 +393,105 @@ def _parameters(function: ast.FunctionDef, *, drop_self: bool = False) -> tuple[
     return set(names), required
 
 
+_MUTATING_METHODS = frozenset(
+    {
+        "append",
+        "extend",
+        "insert",
+        "pop",
+        "remove",
+        "clear",
+        "sort",
+        "reverse",
+        "update",
+        "setdefault",
+        "add",
+        "discard",
+    }
+)
+
+
+def _iter_own_scope_nodes(function: ast.FunctionDef) -> list[ast.AST]:
+    """Walk statements/expressions in *function* without entering nested scopes."""
+    visited: list[ast.AST] = []
+    stack: list[ast.AST] = list(reversed(function.body))
+    while stack:
+        node = stack.pop()
+        visited.append(node)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        children = list(ast.iter_child_nodes(node))
+        stack.extend(reversed(children))
+    return visited
+
+
+def _dict_expr_keys(expr: ast.AST, local_dicts: Mapping[str, set[str] | None]) -> set[str] | None:
+    if isinstance(expr, ast.Dict):
+        keys: set[str] = set()
+        for key in expr.keys:
+            if not isinstance(key, ast.Constant) or not isinstance(key.value, str):
+                return None
+            keys.add(key.value)
+        return keys
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id == "dict"
+        and not expr.args
+        and all(kw.arg is not None for kw in expr.keywords)
+    ):
+        return {kw.arg for kw in expr.keywords if kw.arg is not None}
+    if isinstance(expr, ast.Name) and expr.id in local_dicts:
+        val = local_dicts[expr.id]
+        return set(val) if val is not None else None
+    return None
+
+
 def _returned_dict_keys(function: ast.FunctionDef) -> set[str] | None:
-    returns = [node for node in ast.walk(function) if isinstance(node, ast.Return)]
-    if len(returns) != 1 or not isinstance(returns[0].value, ast.Dict):
+    """Statically resolve the returned dict keys of ``_make_inputs`` (fail-closed)."""
+    local_dicts: dict[str, set[str] | None] = {}
+    own_nodes = _iter_own_scope_nodes(function)
+    for node in own_nodes:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+            if isinstance(target, ast.Name):
+                local_dicts[target.id] = _dict_expr_keys(node.value, local_dicts)
+            elif (
+                isinstance(target, ast.Subscript)
+                and isinstance(target.value, ast.Name)
+                and target.value.id in local_dicts
+            ):
+                existing = local_dicts[target.value.id]
+                if (
+                    existing is not None
+                    and isinstance(target.slice, ast.Constant)
+                    and isinstance(target.slice.value, str)
+                ):
+                    existing.add(target.slice.value)
+                else:
+                    local_dicts[target.value.id] = None
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.value is not None
+        ):
+            local_dicts[node.target.id] = _dict_expr_keys(node.value, local_dicts)
+
+    returns = [node for node in own_nodes if isinstance(node, ast.Return)]
+    if not returns:
         return None
-    keys: set[str] = set()
-    for key in returns[0].value.keys:
-        if not isinstance(key, ast.Constant) or not isinstance(key.value, str):
+    resolved_sets: list[set[str]] = []
+    for ret in returns:
+        if ret.value is None:
             return None
-        keys.add(key.value)
-    return keys
+        keys = _dict_expr_keys(ret.value, local_dicts)
+        if keys is None:
+            return None
+        resolved_sets.append(keys)
+    first = resolved_sets[0]
+    if any(s != first for s in resolved_sets[1:]):
+        return None
+    return first
 
 
 def _root_name(value: ast.AST) -> str | None:
@@ -360,21 +500,100 @@ def _root_name(value: ast.AST) -> str | None:
     return value.id if isinstance(value, ast.Name) else None
 
 
-def _mutated_parameters(function: ast.FunctionDef) -> set[str]:
+def _direct_mutated_names(function: ast.FunctionDef) -> set[str]:
+    own_nodes = _iter_own_scope_nodes(function)
+    aliases: dict[str, str] = {}
+    for node in own_nodes:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Name)
+        ):
+            src = aliases.get(node.value.id, node.value.id)
+            aliases[node.targets[0].id] = src
+
+    def _resolve(name: str | None) -> str | None:
+        if name is None:
+            return None
+        return aliases.get(name, name)
+
     mutated: set[str] = set()
-    for node in ast.walk(function):
+    for node in own_nodes:
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            if node.func.attr.endswith("_"):
-                name = _root_name(node.func.value)
+            attr = node.func.attr
+            is_inplace = (attr.endswith("_") and not attr.startswith("__")) or (
+                attr in _MUTATING_METHODS
+            )
+            if is_inplace:
+                name = _resolve(_root_name(node.func.value))
                 if name:
                     mutated.add(name)
         elif isinstance(node, (ast.Assign, ast.AugAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             for target in targets:
                 if isinstance(target, (ast.Subscript, ast.Attribute)):
-                    name = _root_name(target)
+                    name = _resolve(_root_name(target))
                     if name:
                         mutated.add(name)
+        elif isinstance(node, ast.Delete):
+            for target in node.targets:
+                if isinstance(target, (ast.Subscript, ast.Attribute)):
+                    name = _resolve(_root_name(target))
+                    if name:
+                        mutated.add(name)
+    return mutated
+
+
+def _mutated_parameters(
+    function: ast.FunctionDef, *, reference_tree: ast.Module | None = None
+) -> set[str]:
+    mutated = _direct_mutated_names(function)
+    if reference_tree is None:
+        return mutated
+    # 1-hop local helper propagation for module-level functions and Model methods.
+    helper_mutated_slots: dict[str, tuple[list[str], set[str]]] = {}
+    for node in reference_tree.body:
+        if isinstance(node, ast.FunctionDef):
+            param_names = [a.arg for a in list(node.args.posonlyargs) + list(node.args.args)]
+            helper_mutated_slots[node.name] = (param_names, _direct_mutated_names(node))
+        elif isinstance(node, ast.ClassDef) and node.name == "Model":
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name != "forward":
+                    param_names = [
+                        a.arg for a in list(item.args.posonlyargs) + list(item.args.args)
+                    ]
+                    if param_names and param_names[0] == "self":
+                        param_names = param_names[1:]
+                    helper_mutated_slots[f"self.{item.name}"] = (
+                        param_names,
+                        _direct_mutated_names(item),
+                    )
+    for node in _iter_own_scope_nodes(function):
+        if not isinstance(node, ast.Call):
+            continue
+        callee: str | None = None
+        if isinstance(node.func, ast.Name):
+            callee = node.func.id
+        elif (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "self"
+        ):
+            callee = f"self.{node.func.attr}"
+        if callee not in helper_mutated_slots:
+            continue
+        param_names, helper_muts = helper_mutated_slots[callee]
+        for idx, arg in enumerate(node.args):
+            if idx < len(param_names) and param_names[idx] in helper_muts:
+                arg_name = _root_name(arg)
+                if arg_name:
+                    mutated.add(arg_name)
+        for kw in node.keywords:
+            if kw.arg in helper_muts:
+                arg_name = _root_name(kw.value)
+                if arg_name:
+                    mutated.add(arg_name)
     return mutated
 
 
@@ -408,7 +627,13 @@ def _operator_contract(
         init_parameters, required_init = _parameters(constructor, drop_self=True)
         init_has_varkw = constructor.args.kwarg is not None
     returned = _returned_dict_keys(make_inputs)
-    if returned is not None and not (required_forward <= returned <= forward_parameters):
+    if returned is None:
+        _fail(
+            "unverifiable_input_contract",
+            input_path,
+            "_make_inputs must statically return a dict with string keys matching Model.forward",
+        )
+    if not (required_forward <= returned <= forward_parameters):
         _fail(
             "abi_incompatible_false_sharing",
             operator_dir,
@@ -424,7 +649,9 @@ def _operator_contract(
         "required_init": required_init,
         "init_has_varkw": init_has_varkw,
         "forward_parameters": forward_parameters,
-        "mutated_parameters": _mutated_parameters(forward) & forward_parameters,
+        "mutated_parameters": (
+            _mutated_parameters(forward, reference_tree=reference_tree) & forward_parameters
+        ),
     }
     cache[key] = contract
     return contract
@@ -442,16 +669,28 @@ def _load_hardware_profile_ids(hardware_dir: Path) -> set[str]:
             f"hardware profile directory not found: {hardware_dir}",
         )
     ids: set[str] = set()
-    for yaml_path in sorted(hardware_dir.glob("*.yaml")):
+    yaml_paths = sorted(
+        p for p in hardware_dir.iterdir() if p.is_file() and p.suffix.lower() in {".yaml", ".yml"}
+    )
+    for yaml_path in yaml_paths:
         ids.add(_normalize_hw_id(yaml_path.stem))
         try:
             raw = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if isinstance(raw, Mapping):
-            hw = raw.get("hardware")
-            if isinstance(hw, Mapping) and isinstance(hw.get("name"), str) and hw["name"].strip():
-                ids.add(_normalize_hw_id(hw["name"]))
+        except (OSError, UnicodeError, yaml.YAMLError) as exc:
+            _fail(
+                "invalid_hardware_profile",
+                yaml_path,
+                f"failed to parse hardware profile YAML: {exc}",
+            )
+        if not isinstance(raw, Mapping):
+            _fail(
+                "invalid_hardware_profile",
+                yaml_path,
+                "hardware profile YAML must contain a top-level mapping",
+            )
+        hw = raw.get("hardware")
+        if isinstance(hw, Mapping) and isinstance(hw.get("name"), str) and hw["name"].strip():
+            ids.add(_normalize_hw_id(hw["name"]))
     return ids
 
 
@@ -472,7 +711,7 @@ def _validate_collection(
         _fail(
             "invalid_collection", path, "unsupported schema_version (expected atrex.collection.v2)"
         )
-    if value["stage"] not in {"prefill", "decode", "hybrid"}:
+    if not isinstance(value["stage"], str) or value["stage"] not in {"prefill", "decode", "hybrid"}:
         _fail("invalid_collection", path, "invalid stage")
     for field in ("coverage", "traffic", "deployment", "source"):
         if not isinstance(value[field], Mapping):
@@ -598,16 +837,25 @@ def _is_nonneg_int(value: object) -> bool:
     return type(value) is int and value >= 0
 
 
-def _json_eq(left: object, right: object) -> bool:
+def _json_eq(left: object, right: object, *, _depth: int = 0) -> bool:
+    if _depth > _MAX_JSON_DEPTH:
+        raise ValueError("JSON nesting depth exceeds limit")
     if isinstance(left, bool) or isinstance(right, bool):
         return type(left) is bool and type(right) is bool and left == right
     if isinstance(left, (int, float)) and isinstance(right, (int, float)):
         return left == right
     if isinstance(left, list) and isinstance(right, list):
-        return len(left) == len(right) and all(_json_eq(a, b) for a, b in zip(left, right))
+        return len(left) == len(right) and all(
+            _json_eq(a, b, _depth=_depth + 1) for a, b in zip(left, right)
+        )
     if isinstance(left, Mapping) and isinstance(right, Mapping):
-        return set(left) == set(right) and all(_json_eq(left[k], right[k]) for k in left)
+        return set(left) == set(right) and all(
+            _json_eq(left[k], right[k], _depth=_depth + 1) for k in left
+        )
     return type(left) is type(right) and left == right
+
+
+_ALLOCATING_INVARIANT_FUNCTIONS = frozenset({"set", "sorted"})
 
 
 def _eval_invariant_node(
@@ -621,12 +869,8 @@ def _eval_invariant_node(
     if isinstance(node, ast.Expression):
         return _eval_invariant_node(node.body, context, path, depth + 1)
     if isinstance(node, ast.Constant):
-        if isinstance(node.value, (str, bytes)) and len(node.value) > _MAX_INVARIANT_LEN:
-            _fail("invalid_shape_invariant", path, "constant literal too large")
         return node.value
     if isinstance(node, ast.Name):
-        if node.id not in context:
-            _fail("invalid_shape_invariant", path, f"unknown name: {node.id}")
         return context[node.id]
     if isinstance(node, ast.List):
         return [_eval_invariant_node(elt, context, path, depth + 1) for elt in node.elts]
@@ -636,11 +880,9 @@ def _eval_invariant_node(
         operand = _eval_invariant_node(node.operand, context, path, depth + 1)
         if isinstance(node.op, ast.Not):
             return not operand
-        if isinstance(node.op, ast.USub):
-            if not _is_number(operand):
-                _fail("invalid_shape_invariant", path, "unary '-' requires a numeric operand")
-            return -operand
-        _fail("invalid_shape_invariant", path, f"forbidden unary op {type(node.op).__name__}")
+        if not _is_number(operand):
+            _fail("invalid_shape_invariant", path, "unary '-' requires a numeric operand")
+        return -operand
     if isinstance(node, ast.BoolOp):
         if isinstance(node.op, ast.And):
             val: Any = True
@@ -649,14 +891,12 @@ def _eval_invariant_node(
                 if not val:
                     return val
             return val
-        if isinstance(node.op, ast.Or):
-            val = False
-            for child in node.values:
-                val = _eval_invariant_node(child, context, path, depth + 1)
-                if val:
-                    return val
-            return val
-        _fail("invalid_shape_invariant", path, f"forbidden bool op {type(node.op).__name__}")
+        val = False
+        for child in node.values:
+            val = _eval_invariant_node(child, context, path, depth + 1)
+            if val:
+                return val
+        return val
     if isinstance(node, ast.BinOp):
         left = _eval_invariant_node(node.left, context, path, depth + 1)
         right = _eval_invariant_node(node.right, context, path, depth + 1)
@@ -670,9 +910,7 @@ def _eval_invariant_node(
             return left * right
         if isinstance(node.op, ast.FloorDiv):
             return left // right
-        if isinstance(node.op, ast.Mod):
-            return left % right
-        _fail("invalid_shape_invariant", path, f"forbidden binary op {type(node.op).__name__}")
+        return left % right
     if isinstance(node, ast.Compare):
         left = _eval_invariant_node(node.left, context, path, depth + 1)
         for op, comparator in zip(node.ops, node.comparators):
@@ -691,10 +929,8 @@ def _eval_invariant_node(
                 ok = left >= right
             elif isinstance(op, ast.In):
                 ok = left in right
-            elif isinstance(op, ast.NotIn):
-                ok = left not in right
             else:
-                _fail("invalid_shape_invariant", path, f"forbidden compare {type(op).__name__}")
+                ok = left not in right
             if not ok:
                 return False
             left = right
@@ -703,22 +939,17 @@ def _eval_invariant_node(
         target = _eval_invariant_node(node.value, context, path, depth + 1)
         index = _eval_invariant_node(node.slice, context, path, depth + 1)
         return target[index]
-    if isinstance(node, ast.Call):
-        if (
-            not isinstance(node.func, ast.Name)
-            or node.func.id not in _INVARIANT_FUNCTIONS
-            or node.keywords
-        ):
-            _fail("invalid_shape_invariant", path, "forbidden call")
-        fn = _INVARIANT_FUNCTIONS[node.func.id]
-        args = [_eval_invariant_node(arg, context, path, depth + 1) for arg in node.args]
+    assert isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    fn_name = node.func.id
+    fn = _INVARIANT_FUNCTIONS[fn_name]
+    args = [_eval_invariant_node(arg, context, path, depth + 1) for arg in node.args]
+    if fn_name in _ALLOCATING_INVARIANT_FUNCTIONS:
         for arg in args:
             if isinstance(arg, (list, tuple, set, Mapping, str)) and (
                 len(arg) > _MAX_INVARIANT_COLLECTION
             ):
                 _fail("invalid_shape_invariant", path, "collection size exceeds invariant limit")
-        return fn(*args)
-    _fail("invalid_shape_invariant", path, f"forbidden node {type(node).__name__}")
+    return fn(*args)
 
 
 def _is_valid_subscript_slice(slice_node: ast.AST) -> bool:
@@ -810,7 +1041,7 @@ def _validate_value_spec(spec: object, path: Path) -> None:
     if extra:
         _fail("invalid_shape_range", path, f"unexpected domain_spec keys: {sorted(extra)}")
     kind = spec["type"]
-    if kind not in _VALID_RANGE_TYPES:
+    if not isinstance(kind, str) or kind not in _VALID_RANGE_TYPES:
         _fail("invalid_shape_range", path, f"unsupported range type {kind!r}")
     for bound in ("min", "max"):
         if bound in spec and not _is_number(spec[bound]):
@@ -852,19 +1083,26 @@ def _validate_value_spec(spec: object, path: Path) -> None:
             _fail("invalid_shape_range", path, "domain_spec.required must be a string list")
 
 
-def _matches(value: object, spec: object, path: Path) -> bool:
+def _matches(value: object, spec: object, path: Path, *, _depth: int = 0) -> bool:
+    if _depth > _MAX_JSON_DEPTH:
+        _fail("invalid_shape_range", path, "value_spec nesting exceeds maximum depth")
     if not isinstance(spec, Mapping):
-        return _json_eq(value, spec)
+        try:
+            return _json_eq(value, spec, _depth=_depth)
+        except ValueError as exc:
+            _fail("invalid_shape_range", path, str(exc))
     if "type" not in spec and "one_of" not in spec:
         return (
             isinstance(value, Mapping)
             and set(value) == set(spec)
-            and all(_matches(value[key], child, path) for key, child in spec.items())
+            and all(
+                _matches(value[key], child, path, _depth=_depth + 1) for key, child in spec.items()
+            )
         )
     if "one_of" in spec:
         choices = spec["one_of"]
         return isinstance(choices, list) and any(
-            _matches(value, choice, path) for choice in choices
+            _matches(value, choice, path, _depth=_depth + 1) for choice in choices
         )
     kind = spec.get("type")
     if kind == "null":
@@ -913,22 +1151,37 @@ def _matches(value: object, spec: object, path: Path) -> bool:
             positions = spec["positions"]
             if not isinstance(positions, list) or len(positions) != len(value):
                 return False
-            return all(_matches(item, pos_spec, path) for item, pos_spec in zip(value, positions))
+            return all(
+                _matches(item, pos_spec, path, _depth=_depth + 1)
+                for item, pos_spec in zip(value, positions)
+            )
         if "items" not in spec:
             return True
-        return all(_matches(item, spec["items"], path) for item in value)
+        return all(_matches(item, spec["items"], path, _depth=_depth + 1) for item in value)
     if kind == "object":
+        if not isinstance(value, Mapping):
+            return False
         properties = spec.get("properties")
+        if properties is None:
+            required = spec.get("required")
+            if required is None:
+                return True
+            return (
+                isinstance(required, list)
+                and all(isinstance(key, str) for key in required)
+                and set(required) <= set(value)
+            )
         if not isinstance(properties, Mapping):
             return False
         required = spec.get("required", list(properties))
         return (
-            isinstance(value, Mapping)
-            and isinstance(required, list)
+            isinstance(required, list)
             and all(isinstance(key, str) for key in required)
             and set(required) <= set(value) <= set(properties)
-            and set(required) <= set(properties)
-            and all(_matches(child, properties[key], path) for key, child in value.items())
+            and all(
+                _matches(child, properties[key], path, _depth=_depth + 1)
+                for key, child in value.items()
+            )
         )
     _fail("invalid_shape_range", path, f"unsupported range type {kind!r}")
 
@@ -976,10 +1229,6 @@ def _validate_shape_range(
     _require_keys(case, {"init_kwargs", "input_kwargs"}, path, exact=True)
     init = case["init_kwargs"]
     inputs = case["input_kwargs"]
-    if init is not None and not isinstance(init, Mapping):
-        _fail("invalid_shape_case", path, f"{shape_id}.init_kwargs must be object or null")
-    if not isinstance(inputs, Mapping):
-        _fail("invalid_shape_case", path, f"{shape_id}.input_kwargs must be an object")
     init_spec = shape_range["init_kwargs"]
     if init is None and (init_spec is None or init_spec == {}):
         init_ok = True
@@ -1034,7 +1283,7 @@ def _validate_metadata(
     extra_fields = set(metadata) - _ALLOWED_METADATA_FIELDS
     if extra_fields:
         _fail("unexpected_field", path, f"unexpected fields: {sorted(extra_fields)}")
-    if metadata["schema_version"] not in {
+    if not isinstance(metadata["schema_version"], str) or metadata["schema_version"] not in {
         "atrex.collection_operator_metadata.v2",
         "atrex.collection_operator_metadata.v3",
     }:
@@ -1102,7 +1351,8 @@ def _validate_metadata(
             "optional scratch_inputs/output_mask_method/input_device_policy/"
             "correctness_tolerances/correctness_min_cases",
         )
-    if declared.get("input_device_policy", "move") not in {"move", "preserve"}:
+    policy = declared.get("input_device_policy", "move")
+    if not isinstance(policy, str) or policy not in {"move", "preserve"}:
         _fail("invalid_input_device_policy", path, "input_device_policy must be move or preserve")
     method = declared.get("output_mask_method")
     if method is not None and (
@@ -1298,7 +1548,8 @@ def _validate_roofline(path: Path, roofline: Mapping[str, Any], cases: Mapping[s
                         f"invalid SOL_time_ms[{sku!r}] for {shape_id}",
                     )
         if "bottleneck" in entry and entry["bottleneck"] is not None:
-            if entry["bottleneck"] not in _VALID_BOTTLENECKS:
+            bn = entry["bottleneck"]
+            if not isinstance(bn, str) or bn not in _VALID_BOTTLENECKS:
                 _fail(
                     "invalid_roofline",
                     path,
@@ -1350,7 +1601,10 @@ def _validate_appearance(
             or not isinstance(case, Mapping)
         ):
             _fail("invalid_shape_case", cases_path, f"invalid Shape ID or case: {shape_id!r}")
-        fingerprint = canonical_sha256(case)
+        try:
+            fingerprint = canonical_sha256(_normalize_dedup_value(case))
+        except ValueError as exc:
+            _fail("invalid_shape_case", cases_path, str(exc))
         if fingerprint in fingerprints:
             _fail("duplicate_shape_case", cases_path, "duplicate canonical Shape cases")
         fingerprints.add(fingerprint)
@@ -1415,7 +1669,6 @@ def validate_dataset(
     *,
     hardware_dir: str | Path | None = None,
     allow_empty: bool = False,
-    check_hardware_profiles: bool = True,
 ) -> ValidationSummary:
     """Validate an Atrex-Bench V2 dataset root (containing ``operators/`` and ``collections/``)."""
     dataset_root = Path(root)
@@ -1453,7 +1706,7 @@ def validate_dataset(
         _fail("invalid_dataset", collections_root, "no Collections found")
 
     known_hardware_ids: set[str] | None = None
-    if check_hardware_profiles and hardware_dir is not None:
+    if hardware_dir is not None:
         known_hardware_ids = _load_hardware_profile_ids(Path(hardware_dir))
 
     operator_paths: dict[str, Path] = {}

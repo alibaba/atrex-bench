@@ -121,6 +121,10 @@ def _validate_launch_paths(config: Mapping[str, object]) -> None:
         except (FileNotFoundError, ValueError) as error:
             raise AtrexConfigError(str(error)) from error
     else:
+        if config.get("data_dir") is not None:
+            raise AtrexConfigError(
+                "data_dir can only be used together with collection and operator"
+            )
         reference_dir = _required_path(config, "reference_dir")
         if not reference_dir.is_dir():
             raise AtrexConfigError(f"reference_dir does not exist: {reference_dir}")

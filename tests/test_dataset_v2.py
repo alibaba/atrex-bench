@@ -194,7 +194,8 @@ def test_canonical_hashing_and_collection_content_id_stability() -> None:
 
 
 def test_json_schemas_validate_v2_fixture() -> None:
-    jsonschema = pytest.importorskip("jsonschema")
+    import jsonschema
+
     validators = {
         schema_path.name.replace(".schema.json", ""): jsonschema.Draft202012Validator(
             json.loads(schema_path.read_text(encoding="utf-8"))
@@ -559,7 +560,7 @@ def test_v2_cli_scripts_validate_roofline_static_check_and_site_extract(tmp_path
     roofline_out = json.loads(proc.stdout)
     assert len(roofline_out["shapes"]) == 2
 
-    # static_roofline_check.py on V2 fixture and empty data/
+    # static_roofline_check.py on V2 fixture; empty data/ requires --allow-empty
     subprocess.run(
         [
             sys.executable,
@@ -572,12 +573,25 @@ def test_v2_cli_scripts_validate_roofline_static_check_and_site_extract(tmp_path
         text=True,
         check=True,
     )
+    empty_strict = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts/static_roofline_check.py"),
+            "--data-root",
+            str(REPO_ROOT / "data"),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert empty_strict.returncode == 2
     subprocess.run(
         [
             sys.executable,
             str(REPO_ROOT / "scripts/static_roofline_check.py"),
             "--data-root",
             str(REPO_ROOT / "data"),
+            "--allow-empty",
         ],
         env=env,
         capture_output=True,
@@ -921,3 +935,391 @@ def test_ray_data_worker_path_safety_and_driver_snapshot_allowlist(tmp_path: Pat
                 "input": str(candidate),
             }
         )
+
+
+# ---------------------------------------------------------------------------
+# 7. PR #26 external-review regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_stage_generation_access_blocks_hidden_files_via_stage_paths(tmp_path: Path) -> None:
+    appearance_dir = (
+        V2_FIXTURE / "collections" / "demo_llm_h20_bf16_tp2_prefill" / "operators" / "rms_norm_bf16"
+    )
+    template = REPO_ROOT / "prompt" / "triton" / "generate_kernel.md"
+
+    # Passing a V2 appearance dir or individual hidden files via stage_paths must fail closed
+    for forbidden_target in (
+        appearance_dir,
+        appearance_dir / "shape_cases.json",
+        appearance_dir / "metadata.json",
+        V2_FIXTURE / "collections" / "demo_llm_h20_bf16_tp2_prefill" / "collection.json",
+    ):
+        with pytest.raises(ValueError, match="hidden benchmark file"):
+            with stage_generation_access(
+                template, appearance_dir, stage_paths=[forbidden_target]
+            ):
+                pass
+
+    fake_git = tmp_path / "repo" / ".git"
+    fake_git.mkdir(parents=True)
+    (fake_git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="restricted directory"):
+        with stage_generation_access(template, appearance_dir, stage_paths=[tmp_path / "repo"]):
+            pass
+
+
+def test_v2_evaluation_archive_is_self_contained_and_replayable(tmp_path: Path) -> None:
+    root = _copy_v2_fixture(tmp_path / "source_data")
+    candidate = root / "operators" / "rms_norm_bf16" / "reference.py"
+    out_first = tmp_path / "run1"
+    first = evaluate(
+        {
+            "input": str(candidate),
+            "collection": "demo_llm_h20_bf16_tp2_prefill",
+            "operator": "rms_norm_bf16",
+            "data_dir": str(root),
+            "output": str(out_first),
+            "shape_ids": ["0"],
+            "warmup_iters": 1,
+            "bench_iters": 2,
+            "skip_kernel_attribution": True,
+        }
+    )
+    assert first["passed"]["correctness"]["0"]["status"] == "passed"
+    assert first["error"] is None
+
+    manifests = list(out_first.rglob("staging_manifest.json"))
+    assert len(manifests) == 1
+    manifest = json.loads(manifests[0].read_text(encoding="utf-8"))
+    archived_ref = Path(manifest["archived_reference_dir"])
+    archived_cand = manifests[0].parent / "candidate.py"
+    assert archived_ref.is_dir() and is_v2_appearance_dir(archived_ref)
+
+    # Delete the original dataset tree completely; replay from archive alone must succeed
+    shutil.rmtree(root)
+    replayed = evaluate(
+        {
+            "input": str(archived_cand),
+            "reference_dir": str(archived_ref),
+            "output": str(tmp_path / "run2"),
+            "shape_ids": ["0"],
+            "warmup_iters": 1,
+            "bench_iters": 2,
+            "skip_kernel_attribution": True,
+        }
+    )
+    assert replayed["passed"]["correctness"]["0"]["status"] == "passed"
+    assert replayed["error"] is None
+    assert replayed["kernel"]["collection"] == "demo_llm_h20_bf16_tp2_prefill"
+    assert replayed["kernel"]["operator"] == "rms_norm_bf16"
+
+
+def test_roofline_analytic_overrides_match_v2_dtype_suffixed_ids() -> None:
+    from scripts import roofline as roofline_cli
+
+    assert roofline_cli._canonical_override_op_name("fused_moe_bf16") == "fused_moe"
+    assert (
+        roofline_cli._canonical_override_op_name("fp8_blockscale_fused_moe_fp8_e4m3")
+        == "fp8_blockscale_fused_moe"
+    )
+    assert (
+        roofline_cli._canonical_override_op_name("chunk_gated_delta_rule_state_bf16")
+        == "chunk_gated_delta_rule_state"
+    )
+    sample_moe = {
+        "input_kwargs": {
+            "num_tokens": 16,
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_experts": 8,
+            "top_k": 2,
+        }
+    }
+    assert roofline_cli._operator_static_q_override("fused_moe_bf16", sample_moe) == (
+        roofline_cli._operator_static_q_override("fused_moe", sample_moe)
+    )
+
+
+def test_validator_malformed_types_deep_json_and_parser_overflow(tmp_path: Path) -> None:
+    # 1. Unhashable JSON lists at all 5 membership-check sites must raise ValidationError
+    # (a) collection.stage
+    r = _copy_v2_fixture(tmp_path / "m1")
+    p = r / "collections/demo_llm_h20_bf16_tp2_prefill/collection.json"
+    d = json.loads(p.read_text(encoding="utf-8"))
+    d["stage"] = ["prefill"]
+    p.write_text(json.dumps(d), encoding="utf-8")
+    with pytest.raises(ValidationError, match="invalid_collection"):
+        validate_dataset(r, hardware_dir=HARDWARE_DIR)
+
+    # (b) shape_range type
+    r = _copy_v2_fixture(tmp_path / "m2")
+    p = r / "collections/demo_llm_h20_bf16_tp2_prefill/operators/rms_norm_bf16/shape_range.json"
+    d = json.loads(p.read_text(encoding="utf-8"))
+    d["input_kwargs"]["num_tokens"]["type"] = ["integer"]
+    p.write_text(json.dumps(d), encoding="utf-8")
+    with pytest.raises(ValidationError, match="invalid_shape_range"):
+        validate_dataset(r, hardware_dir=HARDWARE_DIR)
+
+    # (c) metadata.schema_version & (d) input_device_policy
+    r = _copy_v2_fixture(tmp_path / "m3")
+    p = r / "collections/demo_llm_h20_bf16_tp2_prefill/operators/rms_norm_bf16/metadata.json"
+    d = json.loads(p.read_text(encoding="utf-8"))
+    d["schema_version"] = []
+    p.write_text(json.dumps(d), encoding="utf-8")
+    with pytest.raises(ValidationError, match="invalid_metadata"):
+        validate_dataset(r, hardware_dir=HARDWARE_DIR)
+    d["schema_version"] = "atrex.collection_operator_metadata.v2"
+    d["benchmark_contract"]["input_device_policy"] = []
+    p.write_text(json.dumps(d), encoding="utf-8")
+    with pytest.raises(ValidationError, match="invalid_input_device_policy"):
+        validate_dataset(r, hardware_dir=HARDWARE_DIR)
+
+    # (e) roofline.bottleneck
+    r = _copy_v2_fixture(tmp_path / "m4")
+    p = r / "collections/demo_llm_h20_bf16_tp2_prefill/operators/rms_norm_bf16/roofline.json"
+    d = json.loads(p.read_text(encoding="utf-8"))
+    d["shapes"]["0"]["bottleneck"] = ["memory"]
+    p.write_text(json.dumps(d), encoding="utf-8")
+    with pytest.raises(ValidationError, match="invalid_roofline"):
+        validate_dataset(r, hardware_dir=HARDWARE_DIR)
+
+    # 2. Deeply nested JSON must raise ValidationError, not RecursionError
+    r = _copy_v2_fixture(tmp_path / "m5")
+    p = r / "collections/demo_llm_h20_bf16_tp2_prefill/operators/rms_norm_bf16/shape_cases.json"
+    deep_json = (
+        '{"0": {"init_kwargs": null, "input_kwargs": {"x": '
+        + "[" * 200
+        + "1"
+        + "]" * 200
+        + "}}}"
+    )
+    p.write_text(deep_json, encoding="utf-8")
+    with pytest.raises(ValidationError, match="invalid_json"):
+        validate_dataset(r, hardware_dir=HARDWARE_DIR)
+
+    # 3. Deep unary-op overflow in reference.py must raise ValidationError, not MemoryError
+    r = _copy_v2_fixture(tmp_path / "m6")
+    ref_p = r / "operators/rms_norm_bf16/reference.py"
+    ref_p.write_text(
+        "class Model:\n    def forward(self, x):\n        return " + "-" * 200000 + "1\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValidationError, match="invalid_operator_source"):
+        validate_dataset(r, hardware_dir=HARDWARE_DIR)
+
+
+def test_validator_leak_detection_private_ips_paths_and_public_citations(tmp_path: Path) -> None:
+    root = _copy_v2_fixture(tmp_path / "data")
+    md_path = (
+        root / "collections/demo_llm_h20_bf16_tp2_prefill/operators/rms_norm_bf16/metadata.json"
+    )
+    md = json.loads(md_path.read_text(encoding="utf-8"))
+
+    # Legitimate public https citations & non-IP version strings must be accepted
+    md["description"] = "RMSNorm; see https://arxiv.org/abs/1910.07467 (v1.10.0.0.1)"
+    md_path.write_text(json.dumps(md), encoding="utf-8")
+    validate_dataset(root, hardware_dir=HARDWARE_DIR)
+
+    # Private RFC1918 (172.16/12), IPv6 loopback, flag-prefixed path, UNC path, and query-param leak
+    for leaked in (
+        "fetched from 172.16.5.4 internally",
+        "local ipv6 ::1 endpoint",
+        "--config=/etc/passwd",
+        r"\\fileserver\share\dump.bin",
+        "see https://huggingface.co/x?u=https://evil.alibaba-inc.com",
+    ):
+        md["description"] = leaked
+        md_path.write_text(json.dumps(md), encoding="utf-8")
+        with pytest.raises(ValidationError, match="release_path_leak"):
+            validate_dataset(root, hardware_dir=HARDWARE_DIR)
+
+
+def test_validator_ast_contracts_fail_closed_and_detect_richer_mutations(tmp_path: Path) -> None:
+    # 1. Local dict variable `kw = {...}; return kw` with wrong key is caught
+    root = _copy_v2_fixture(tmp_path / "ast1")
+    op_dir = root / "collections/demo_llm_h20_bf16_tp2_prefill/operators/rms_norm_bf16"
+    (op_dir / "input.py").write_text(
+        "import torch\n"
+        "def _make_inputs(num_tokens: int, hidden_size: int):\n"
+        "    kw = {\n"
+        "        'x': torch.zeros((num_tokens, hidden_size)),\n"
+        "        'WRONG': torch.zeros((hidden_size,)),\n"
+        "    }\n"
+        "    return kw\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValidationError, match="abi_incompatible_false_sharing"):
+        validate_dataset(root, hardware_dir=HARDWARE_DIR)
+
+    # 2. Non-statically-determinable return fails closed
+    (op_dir / "input.py").write_text(
+        "def _make_inputs(num_tokens: int, hidden_size: int):\n"
+        "    return helper(num_tokens, hidden_size)\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValidationError, match="unverifiable_input_contract"):
+        validate_dataset(root, hardware_dir=HARDWARE_DIR)
+
+    # 3. Container method, del, and 1-hop local helper mutations are all detected
+    init_hdr = "class Model:\n    def __init__(self, eps=1e-6):\n        self.eps = eps\n"
+    for idx, body in enumerate(
+        (
+            init_hdr + "    def forward(self, x, weight):\n        x.append(1)\n        return x\n",
+            init_hdr + "    def forward(self, x, weight):\n        del x[0]\n        return x\n",
+            "def _mutate(t):\n    t.add_(1)\n"
+            + init_hdr
+            + "    def forward(self, x, weight):\n        _mutate(x)\n        return x\n",
+        )
+    ):
+        r = _copy_v2_fixture(tmp_path / f"mut{idx}")
+        (r / "operators/rms_norm_bf16/reference.py").write_text(body, encoding="utf-8")
+        with pytest.raises(ValidationError, match="missing_mutation_contract"):
+            validate_dataset(r, hardware_dir=HARDWARE_DIR)
+
+
+def test_validator_floor_div_large_len_object_spec_yml_hw_and_numeric_twins(tmp_path: Path) -> None:
+    # 1. FloorDiv (//) + large read-only len() + {"type": "object"} without properties
+    root = _copy_v2_fixture(tmp_path / "edge1")
+    op_dir = root / "collections/demo_llm_h20_bf16_tp2_prefill/operators/rms_norm_bf16"
+    sr_path = op_dir / "shape_range.json"
+    cases_path = op_dir / "shape_cases.json"
+    md_path = op_dir / "metadata.json"
+    (op_dir / "input.py").write_text(
+        "import torch\n"
+        "def _make_inputs(num_tokens: int, hidden_size: int, meta: dict, ids: list):\n"
+        "    return {\n"
+        "        'x': torch.zeros((num_tokens, hidden_size)),\n"
+        "        'weight': torch.zeros((hidden_size,)),\n"
+        "    }\n",
+        encoding="utf-8",
+    )
+    sr = {
+        "init_kwargs": {"eps": 1e-06},
+        "input_kwargs": {
+            "num_tokens": {"type": "integer", "min": 16, "max": 4096},
+            "hidden_size": 128,
+            "meta": {"type": "object"},
+            "ids": {"type": "array", "items": {"type": "integer"}},
+        },
+        "cross_field_invariants": [
+            "hidden_size // 2 == 64",
+            "len(ids) == 12000",
+        ],
+    }
+    cases = {
+        "0": {
+            "init_kwargs": {"eps": 1e-06},
+            "input_kwargs": {"num_tokens": 16, "hidden_size": 128, "meta": {}, "ids": [0] * 12000},
+        },
+        "1": {
+            "init_kwargs": {"eps": 1e-06},
+            "input_kwargs": {
+                "num_tokens": 64,
+                "hidden_size": 128,
+                "meta": {"a": 1},
+                "ids": [1] * 12000,
+            },
+        },
+    }
+    sr_path.write_text(json.dumps(sr), encoding="utf-8")
+    cases_path.write_text(json.dumps(cases), encoding="utf-8")
+    md = json.loads(md_path.read_text(encoding="utf-8"))
+    for cm in md["cases"].values():
+        cm.pop("current_case_sha256", None)
+    md_path.write_text(json.dumps(md), encoding="utf-8")
+    validate_dataset(root, hardware_dir=HARDWARE_DIR)
+
+    # Allocating sorted() on 12,000 items is STILL capped
+    sr["cross_field_invariants"] = ["len(sorted(ids)) == 12000"]
+    sr_path.write_text(json.dumps(sr), encoding="utf-8")
+    with pytest.raises(ValidationError, match="collection size exceeds invariant limit"):
+        validate_dataset(root, hardware_dir=HARDWARE_DIR)
+
+    # 2. Numeric duplicate twins (16 vs 16.0) must be caught as duplicate_shape_case
+    root2 = _copy_v2_fixture(tmp_path / "twins")
+    op2 = root2 / "collections/demo_llm_h20_bf16_tp2_prefill/operators/rms_norm_bf16"
+    sr2 = json.loads((op2 / "shape_range.json").read_text(encoding="utf-8"))
+    sr2["input_kwargs"]["num_tokens"]["type"] = "number"
+    (op2 / "shape_range.json").write_text(json.dumps(sr2), encoding="utf-8")
+    c2 = json.loads((op2 / "shape_cases.json").read_text(encoding="utf-8"))
+    c2["1"]["input_kwargs"]["num_tokens"] = 16.0
+    (op2 / "shape_cases.json").write_text(json.dumps(c2), encoding="utf-8")
+    with pytest.raises(ValidationError, match="duplicate_shape_case"):
+        validate_dataset(root2, hardware_dir=HARDWARE_DIR)
+
+    # 3. .yml hardware profile supported & corrupt YAML fails loudly
+    hw_dir = tmp_path / "hw"
+    hw_dir.mkdir()
+    (hw_dir / "H20.yml").write_text("hardware:\n  name: H20\n", encoding="utf-8")
+    validate_dataset(V2_FIXTURE, hardware_dir=hw_dir)
+    (hw_dir / "broken.yaml").write_text(":\n  - [unclosed", encoding="utf-8")
+    with pytest.raises(ValidationError, match="invalid_hardware_profile"):
+        validate_dataset(V2_FIXTURE, hardware_dir=hw_dir)
+
+
+def test_v1_symlink_backward_compat_layout_detection_dtype_and_data_dir_rejection(
+    tmp_path: Path,
+) -> None:
+    # 1. V1 bundle with internal symlink continues to work (backward compat)
+    v1_copy = tmp_path / "v1_symlink_op"
+    shutil.copytree(V1_FIXTURE, v1_copy)
+    real_inp = v1_copy / "real_input.py"
+    shutil.move(str(v1_copy / "input.py"), str(real_inp))
+    (v1_copy / "input.py").symlink_to(real_inp.name)
+    bundle = resolve_reference_bundle(reference_dir=v1_copy, require_files=True)
+    assert bundle.is_v2 is False and bundle.input_path.is_file()
+    snap = _snapshot_sources(
+        {"reference_dir": str(v1_copy), "input": str(v1_copy / "reference.py")}
+    )
+    assert any(k.endswith("/input.py") for k in snap["files"])
+
+    # 2. Mixed V1 root with stray operators/ dir detects as V1; populated V2 + V1 warns
+    mixed_v1 = tmp_path / "mixed_v1"
+    shutil.copytree(V1_FIXTURE, mixed_v1 / "gemm")
+    (mixed_v1 / "operators").mkdir()
+    assert detect_dataset_layout(mixed_v1) == "v1"
+
+    mixed_v2 = _copy_v2_fixture(tmp_path / "mixed_v2")
+    shutil.copytree(V1_FIXTURE, mixed_v2 / "gemm")
+    with pytest.warns(UserWarning, match="Mixed dataset root"):
+        assert detect_dataset_layout(mixed_v2) == "v2"
+
+    # 3. resolve_metadata_dtype uses selected shape_ids and "mixed" (never "+" join)
+    md_multi = {"cases": {"0": {"dtype_compute": "bf16"}, "1": {"dtype_compute": "fp32"}}}
+    assert resolve_metadata_dtype(md_multi, shape_ids=["0"]) == "bf16"
+    assert resolve_metadata_dtype(md_multi, shape_ids=["0", "1"]) == "mixed"
+    assert resolve_metadata_dtype(md_multi) == "mixed"
+
+    # 4. --data-dir / data_dir rejected when paired with reference_dir
+    with pytest.raises(ValueError, match="data_dir cannot be combined"):
+        resolve_reference_bundle(reference_dir=V1_FIXTURE, data_dir=tmp_path)
+    with pytest.raises(AtrexConfigError, match="data_dir"):
+        evaluate(
+            {
+                "input": str(V1_FIXTURE / "reference.py"),
+                "reference_dir": str(V1_FIXTURE),
+                "data_dir": str(tmp_path / "nonexistent"),
+                "output": str(tmp_path / "out_err"),
+            }
+        )
+
+    # 5. Corrupt collection.json in static_roofline_check.py records an ERROR issue
+    bad_v2 = _copy_v2_fixture(tmp_path / "bad_col_json")
+    (bad_v2 / "collections/demo_llm_h20_bf16_tp2_prefill/collection.json").write_text(
+        "{not valid json", encoding="utf-8"
+    )
+    env = {**os.environ, "PYTHONPATH": f"{REPO_ROOT / 'src'}:{REPO_ROOT}"}
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts/static_roofline_check.py"),
+            "--data-root",
+            str(bad_v2),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode != 0
+    assert "INVALID_COLLECTION_MANIFEST" in proc.stdout
