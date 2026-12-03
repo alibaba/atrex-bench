@@ -97,18 +97,52 @@ def _check_ray_version(ray):
 
 def _snapshot_sources(config):
     """Snapshot declared sources and the evaluator; do not ship native site-packages."""
+    from atrex_bench.dataset.resolver import resolve_reference_bundle
+
     files, paths, python_dirs = {}, {}, []
 
     def add(source, destination):
         files[destination] = source.read_bytes()
 
-    reference = Path(config["reference_dir"]).resolve()
-    reference_dest = f"reference/{reference.name}"
-    paths["reference_dir"] = reference_dest
-    python_dirs.append(reference_dest)
-    for source in reference.rglob("*"):
-        if source.is_file() and "__pycache__" not in source.parts:
-            add(source, f"{reference_dest}/{source.relative_to(reference).as_posix()}")
+    ref_bundle = resolve_reference_bundle(
+        reference_dir=Path(config["reference_dir"]) if config.get("reference_dir") else None,
+        data_dir=Path(config["data_dir"]) if config.get("data_dir") else None,
+        collection=config.get("collection"),
+        operator=config.get("operator"),
+        require_files=True,
+    )
+    if ref_bundle.is_v2:
+        assert ref_bundle.collection_id is not None and ref_bundle.data_root is not None
+        shared_op_dir = ref_bundle.data_root / "operators" / ref_bundle.operator_id
+        shared_dest = f"reference/operators/{ref_bundle.operator_id}"
+        appearance_dest = (
+            f"reference/collections/{ref_bundle.collection_id}"
+            f"/operators/{ref_bundle.operator_id}"
+        )
+        paths["reference_dir"] = appearance_dest
+        python_dirs.extend([appearance_dest, shared_dest])
+        for source in shared_op_dir.rglob("*"):
+            if source.is_file() and "__pycache__" not in source.parts:
+                add(source, f"{shared_dest}/{source.relative_to(shared_op_dir).as_posix()}")
+        if ref_bundle.collection_path is not None and ref_bundle.collection_path.is_file():
+            add(
+                ref_bundle.collection_path,
+                f"reference/collections/{ref_bundle.collection_id}/collection.json",
+            )
+        for source in ref_bundle.reference_dir.rglob("*"):
+            if source.is_file() and "__pycache__" not in source.parts:
+                add(
+                    source,
+                    f"{appearance_dest}/{source.relative_to(ref_bundle.reference_dir).as_posix()}",
+                )
+    else:
+        reference = ref_bundle.reference_dir
+        reference_dest = f"reference/{reference.name}"
+        paths["reference_dir"] = reference_dest
+        python_dirs.append(reference_dest)
+        for source in reference.rglob("*"):
+            if source.is_file() and "__pycache__" not in source.parts:
+                add(source, f"{reference_dest}/{source.relative_to(reference).as_posix()}")
     for role in ("input", "baseline_input"):
         if config.get(role) is None:
             continue
@@ -290,7 +324,12 @@ class _ShardEvaluator:
         # cannot distinguish them from inherited driver-local paths. Native
         # dependencies must be installed in the worker interpreter's site-packages.
         os.environ["PYTHONPATH"] = os.pathsep.join(python_paths)
-        self.config = {key: value for key, value in config.items() if key not in _DISTRIBUTION_KEYS}
+        self.config = {
+            key: value
+            for key, value in config.items()
+            if key not in _DISTRIBUTION_KEYS
+            and key not in {"collection", "operator", "data_dir"}
+        }
         self.config.update({key: str(self.root / value) for key, value in bundle["paths"].items()})
         self.config["distribution"] = "local"
         if restarted:
@@ -444,8 +483,17 @@ def evaluate_ray_data(config):
         _check_ray_version(ray)
     except ValueError as error:
         raise AtrexConfigError(str(error)) from error
+    from atrex_bench.dataset.resolver import resolve_reference_bundle
+
     try:
-        all_ids = sorted(json.loads((Path(config["reference_dir"]) / "shapes.json").read_text()))
+        ref_bundle = resolve_reference_bundle(
+            reference_dir=Path(config["reference_dir"]) if config.get("reference_dir") else None,
+            data_dir=Path(config["data_dir"]) if config.get("data_dir") else None,
+            collection=config.get("collection"),
+            operator=config.get("operator"),
+            require_files=True,
+        )
+        all_ids = sorted(json.loads(ref_bundle.shapes_path.read_text(encoding="utf-8")))
         all_ids = select_shape_ids(all_ids, all_ids)
         selected_ids = select_shape_ids(all_ids, config.get("shape_ids"))
     except (OSError, ValueError, TypeError) as error:

@@ -15,6 +15,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Iterator
 
+from atrex_bench.dataset.resolver import (
+    ResolvedReferenceBundle,
+    is_v2_appearance_dir,
+    resolve_reference_bundle,
+)
+
 PLACEHOLDER = "{{REFERENCE_CODE}}"
 CLAUDE_EFFORT = "max"
 # Explicit tool allowlist for claude. Drops WebFetch / WebSearch / Task /
@@ -264,6 +270,7 @@ def _build_generation_bundle(
     duration_s: float,
     skill_mode: bool = False,
     error: str | None = None,
+    collection_id: str | None = None,
 ) -> dict:
     rel = (lambda p: _safe_relative(p, repo_root)) if repo_root is not None else (lambda p: str(p))
 
@@ -275,13 +282,17 @@ def _build_generation_bundle(
     trace_format = "claude-stream-json" if run.cli == "claude" else "codex-jsonl"
     actual_model = _extract_actual_model(trace_text, run.cli) or run.model
 
+    kernel_block: dict[str, object] = {
+        "name": op_name,
+        "backend": backend,
+        "path": output_path.name,
+        "sha256": kernel_sha,
+    }
+    if collection_id is not None:
+        kernel_block["collection"] = collection_id
+
     return {
-        "kernel": {
-            "name": op_name,
-            "backend": backend,
-            "path": output_path.name,
-            "sha256": kernel_sha,
-        },
+        "kernel": kernel_block,
         "agent": {
             "cli": run.cli,
             "model": actual_model,
@@ -461,23 +472,27 @@ def stage_generation_access(
     template_path: Path,
     reference_path: Path,
     stage_paths: Iterable[Path] | None = None,
+    *,
+    bundle: ResolvedReferenceBundle | None = None,
 ) -> Iterator[GenerationAccess]:
     """Stage generation inputs plus an optional whitelist into a temp workspace.
 
-    Always-staged inputs (per the data schema spec, Section 5):
-        * the prompt template
-        * reference.py
-        * any sibling files in ``_AGENT_VISIBLE_SIBLING_FILES`` that exist
-          next to reference.py (currently: input.py, shapes.json)
-
-    Sibling files that are missing are skipped silently — synthetic test
-    references that only ship reference.py still work.
-
-    Explicitly NOT staged: ``metadata.json``, ``roofline.json``, and the
-    legacy ``metadata.yaml`` — those carry agent-leakage-sensitive content
-    (upstream provenance / roofline measurements) and stay out of the
-    candidate's view by allowlist.
+    Always-staged inputs:
+        * the prompt template (and sibling ``constraints.md``)
+        * In V2 (Operator + Collection): ONLY ``reference.py`` (from shared
+          ``data/operators/<op>/``), ``input.py`` (local or shared fallback),
+          and ``shape_range.json``. ``shape_cases.json``, ``metadata.json``,
+          ``roofline.json``, ``collection.json``, and ``solution.py`` are
+          strictly withheld.
+        * In legacy V1: ``reference.py`` and any existing siblings from
+          ``("input.py", "shapes.json")``. ``metadata.json`` and
+          ``roofline.json`` are withheld.
     """
+    resolved_bundle = bundle
+    if resolved_bundle is None and reference_path.is_dir() and is_v2_appearance_dir(reference_path):
+        resolved_bundle = resolve_reference_bundle(
+            reference_dir=reference_path, require_files=False
+        )
 
     with tempfile.TemporaryDirectory(prefix="atrex-generate-") as tmp_dir:
         workspace_root = Path(tmp_dir)
@@ -488,9 +503,7 @@ def stage_generation_access(
         input_dir.mkdir()
 
         staged_template_path = prompt_dir / template_path.name
-        staged_reference_path = input_dir / reference_path.name
         shutil.copy2(template_path, staged_template_path)
-        shutil.copy2(reference_path, staged_reference_path)
 
         # Stage constraints.md next to the template: every prompt instructs the
         # agent to "complete the optimization goals defined in constraints.md",
@@ -499,23 +512,40 @@ def stage_generation_access(
         if constraints_source.is_file():
             shutil.copy2(constraints_source, prompt_dir / constraints_source.name)
 
-        seen_paths = {
-            template_path.resolve(),
-            reference_path.resolve(),
-        }
+        seen_paths = {template_path.resolve()}
 
-        # Auto-stage allowlisted sibling files (input.py, shapes.json) when
-        # they live next to reference.py. Missing ones are silently skipped.
-        reference_dir = reference_path.parent
-        for sibling_name in _AGENT_VISIBLE_SIBLING_FILES:
-            sibling_source = reference_dir / sibling_name
-            if not sibling_source.is_file():
-                continue
-            sibling_resolved = sibling_source.resolve()
-            if sibling_resolved in seen_paths:
-                continue
-            shutil.copy2(sibling_source, input_dir / sibling_name)
-            seen_paths.add(sibling_resolved)
+        if resolved_bundle is not None and resolved_bundle.is_v2:
+            visible_files = resolved_bundle.agent_visible_files()
+            if "reference.py" not in visible_files or not visible_files["reference.py"].is_file():
+                raise FileNotFoundError(
+                    f"Shared V2 reference.py not found: {resolved_bundle.reference_path}"
+                )
+            for dest_name, src_path in visible_files.items():
+                shutil.copy2(src_path, input_dir / dest_name)
+                seen_paths.add(src_path.resolve())
+            staged_reference_path = input_dir / "reference.py"
+        else:
+            actual_reference = (
+                resolved_bundle.reference_path
+                if resolved_bundle is not None
+                else reference_path
+            )
+            staged_reference_path = input_dir / actual_reference.name
+            shutil.copy2(actual_reference, staged_reference_path)
+            seen_paths.add(actual_reference.resolve())
+
+            # Auto-stage allowlisted sibling files (input.py, shapes.json) when
+            # they live next to reference.py. Missing ones are silently skipped.
+            reference_dir = actual_reference.parent
+            for sibling_name in _AGENT_VISIBLE_SIBLING_FILES:
+                sibling_source = reference_dir / sibling_name
+                if not sibling_source.is_file():
+                    continue
+                sibling_resolved = sibling_source.resolve()
+                if sibling_resolved in seen_paths:
+                    continue
+                shutil.copy2(sibling_source, input_dir / sibling_name)
+                seen_paths.add(sibling_resolved)
 
         for stage_path in stage_paths or ():
             stage_resolved = stage_path.resolve()
@@ -850,42 +880,33 @@ def generate_kernel(
     mirror_to_stdout: bool = False,
     repo_root: Path | None = None,
     skill_mode: bool = False,
+    bundle: ResolvedReferenceBundle | None = None,
 ) -> Path:
     """End-to-end: render prompt, call the selected CLI, save the kernel.
 
-    Args:
-        template_path: Path to prompt template.
-        reference_path: Path to reference.py.
-        output_path: Where to write the generated kernel file.
-        cli: Generator CLI to use (``claude`` or ``codex``).
-        model: Optional model name understood by the selected CLI.
-        stage_paths: Optional whitelist of extra files/directories to copy into
-            the isolated temp workspace exposed to the generator CLI.
-        mirror_to_stdout: If true, also echo the trace stream to ``sys.stdout``
-            while the generator runs (useful for foreground monitoring).
-        repo_root: Optional repo root used to relativize prompt-source paths
-            recorded in the bundle. Falls back to absolute paths when omitted.
-        skill_mode: When true, the generator CLI is invoked with the
-            permissions a skill-driven workflow needs — for Claude this
-            appends ``Skill,Task`` to the ``--tools`` allowlist so installed
-            skills (e.g. gpu-kernel-optimizer) can be invoked and spawn
-            subagents. Codex always runs with ``--sandbox
-            danger-full-access`` regardless of this flag (see
-            ``CODEX_SANDBOX_MODE``). Default is false.
-
-    Returns:
-        *output_path* after writing.
-
-    Side effects:
-        Writes the candidate kernel, the streamed ``generated_kernel.trace.log``
-        JSONL sidecar, and the unified ``generation.json`` bundle next to
-        *output_path*. See ``docs/generation_schema.md`` for the bundle schema.
+    ``reference_path`` may be either a legacy V1 ``reference.py`` file or a V2
+    collection appearance directory (``data/collections/<cid>/operators/<op>``).
     """
-    prompt_text = render_prompt(template_path, reference_path)
+    resolved_bundle = bundle
+    if resolved_bundle is None and reference_path.is_dir() and is_v2_appearance_dir(reference_path):
+        resolved_bundle = resolve_reference_bundle(
+            reference_dir=reference_path, require_files=False
+        )
+    actual_reference_path = (
+        resolved_bundle.reference_path
+        if resolved_bundle is not None
+        else reference_path
+    )
+    prompt_text = render_prompt(template_path, actual_reference_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     trace_path = get_generation_trace_path(output_path)
     bundle_path = get_generation_bundle_path(output_path)
-    op_name = reference_path.parent.name
+    op_name = (
+        resolved_bundle.operator_id
+        if resolved_bundle is not None
+        else reference_path.parent.name
+    )
+    collection_id = resolved_bundle.collection_id if resolved_bundle is not None else None
     backend = _backend_from_template(template_path)
 
     started_at = _utc_now_iso()
@@ -895,6 +916,7 @@ def generate_kernel(
         template_path,
         reference_path,
         stage_paths=stage_paths,
+        bundle=resolved_bundle,
     ) as access:
         run = run_generator_cli(
             prompt_text,
@@ -918,14 +940,14 @@ def generate_kernel(
     if candidate_text:
         output_path.write_text(candidate_text)
 
-    bundle = _build_generation_bundle(
+    gen_bundle = _build_generation_bundle(
         op_name=op_name,
         backend=backend,
         output_path=output_path,
         run=run,
         trace_path=trace_path,
         template_path=template_path,
-        reference_path=reference_path,
+        reference_path=actual_reference_path,
         stage_paths=stage_paths,
         repo_root=repo_root,
         prompt_text=prompt_text,
@@ -933,8 +955,9 @@ def generate_kernel(
         completed_at=completed_at,
         duration_s=duration_s,
         skill_mode=skill_mode,
+        collection_id=collection_id,
     )
-    bundle_path.write_text(json.dumps(bundle, indent=2) + "\n")
+    bundle_path.write_text(json.dumps(gen_bundle, indent=2) + "\n")
 
     _raise_for_generation_failure(run)
     return output_path

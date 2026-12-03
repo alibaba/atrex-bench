@@ -13,6 +13,7 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils.flop_counter import FlopCounterMode
 
+from atrex_bench.dataset.resolver import ResolvedReferenceBundle
 from atrex_bench.eval._runtime import (
     ShapeSpec,
     clone_model_inputs,
@@ -29,6 +30,7 @@ from atrex_bench.eval._runtime import (
     load_shape_init_inputs,
     load_shape_spec,
     resolve_input_module,
+    resolve_runtime_bundle,
     summarize_model_inputs,
     validate_reference_module,
 )
@@ -675,24 +677,42 @@ def estimate_theoretical_flops(
     device: str = "auto",
     strict: bool = False,
     shape_id: str = "0",
+    bundle: ResolvedReferenceBundle | None = None,
 ) -> FlopEstimateResult:
     """Estimate theoretical FLOPs for one reference Model.forward() invocation.
 
-    ``shape_id`` selects which entry from ``shapes.json`` (next to
-    ``reference_path``) is used to construct Model and call inputs. Defaults to
-    ``"0"`` for backward compatibility with single-shape callers; per-operator
-    refresh flows pass each shape id in turn.
+    ``shape_id`` selects which entry from ``shape_cases.json`` (V2) or
+    ``shapes.json`` (V1) is used to construct Model and call inputs.
     """
+    resolved_bundle = resolve_runtime_bundle(reference_path, bundle=bundle)
     try:
         resolved_device = get_device(device)
-        module = import_module_from_path(reference_path, "atrex_reference_flops")
+        actual_reference_path = (
+            resolved_bundle.reference_path
+            if resolved_bundle is not None
+            else reference_path
+        )
+        shapes_path = (
+            resolved_bundle.shapes_path
+            if resolved_bundle is not None
+            else reference_path.parent / "shapes.json"
+        )
+        metadata_path = (
+            resolved_bundle.metadata_path
+            if resolved_bundle is not None
+            else reference_path.parent / "metadata.json"
+        )
+        module = import_module_from_path(actual_reference_path, "atrex_reference_flops")
         validate_reference_module(module)
         input_module = resolve_input_module(
-            reference_path, module, module_prefix="atrex_input_flops"
+            reference_path,
+            module,
+            module_prefix="atrex_input_flops",
+            bundle=resolved_bundle,
         )
         shape: ShapeSpec | None
-        if (reference_path.parent / "shapes.json").is_file():
-            shape = load_shape_spec(reference_path, shape_id)
+        if shapes_path.is_file():
+            shape = load_shape_spec(reference_path, shape_id, bundle=resolved_bundle)
             init_inputs = load_shape_init_inputs(shape, resolved_device)
         else:
             shape = None
@@ -700,7 +720,9 @@ def estimate_theoretical_flops(
         model_inputs = clone_model_inputs(init_inputs)
         model = module.Model(*model_inputs.args, **model_inputs.kwargs).to(resolved_device).eval()
         if shape is not None:
-            inputs = load_shape_call_inputs(input_module, shape, resolved_device)
+            inputs = load_shape_call_inputs(
+                input_module, shape, resolved_device, metadata_path=metadata_path
+            )
         else:
             inputs = load_reference_inputs(input_module, resolved_device)
         input_summary = summarize_model_inputs(inputs)
@@ -784,7 +806,7 @@ def estimate_theoretical_flops(
             total_read_bytes=total_read_bytes,
             total_write_bytes=total_write_bytes,
             arithmetic_intensity=arithmetic_intensity,
-            operator_name=infer_operator_id(reference_path),
+            operator_name=infer_operator_id(reference_path, bundle=resolved_bundle),
             device=str(resolved_device),
             environment=_build_environment_payload(resolved_device),
             inputs=input_summary,
@@ -806,6 +828,6 @@ def estimate_theoretical_flops(
             complete=False,
             flops_complete=False,
             bytes_complete=False,
-            operator_name=infer_operator_id(reference_path),
+            operator_name=infer_operator_id(reference_path, bundle=resolved_bundle),
             error=traceback.format_exc(),
         )

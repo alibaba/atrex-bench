@@ -24,6 +24,11 @@ from pathlib import Path
 from typing import Any
 
 try:
+    from atrex_bench.dataset.resolver import (
+        detect_dataset_layout,
+        is_v2_appearance_dir,
+        iter_v2_appearances,
+    )
     from atrex_bench.eval.roofline import (
         RooflineHardware,
         RooflineResult,
@@ -36,6 +41,11 @@ except ModuleNotFoundError:
     repo_src = Path(__file__).resolve().parents[1] / "src"
     if str(repo_src) not in sys.path:
         sys.path.insert(0, str(repo_src))
+    from atrex_bench.dataset.resolver import (  # type: ignore[no-redef]
+        detect_dataset_layout,
+        is_v2_appearance_dir,
+        iter_v2_appearances,
+    )
     from atrex_bench.eval.roofline import (  # type: ignore[no-redef]
         RooflineHardware,
         RooflineResult,
@@ -100,8 +110,25 @@ def _match_hardware_alias(alias: str, hardware_names: list[str]) -> list[str]:
     return matches
 
 
-def _metadata_hardware_aliases(metadata: dict[str, Any]) -> list[str]:
+def _metadata_shape_entries(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Return V2 ``cases`` or V1 ``shapes`` mapping from metadata.json."""
+    for key in ("cases", "shapes"):
+        block = metadata.get(key)
+        if isinstance(block, dict):
+            return block
+    return {}
+
+
+def _metadata_hardware_aliases(
+    metadata: dict[str, Any],
+    collection_manifest: dict[str, Any] | None = None,
+) -> list[str]:
     aliases: list[str] = []
+
+    if isinstance(collection_manifest, dict):
+        hw_id = collection_manifest.get("hardware_profile_id")
+        if isinstance(hw_id, str) and hw_id.strip():
+            aliases.append(hw_id.strip())
 
     trace_filter = metadata.get("trace_filter")
     if isinstance(trace_filter, dict):
@@ -117,6 +144,14 @@ def _metadata_hardware_aliases(metadata: dict[str, Any]) -> list[str]:
     elif isinstance(trace_gpus, str):
         aliases.append(trace_gpus)
 
+    for shape in _metadata_shape_entries(metadata).values():
+        if isinstance(shape, dict):
+            perf = shape.get("production_performance")
+            if isinstance(perf, dict):
+                hw_key = perf.get("hardware_key")
+                if isinstance(hw_key, str) and hw_key.strip():
+                    aliases.append(hw_key.strip())
+
     return aliases
 
 
@@ -125,6 +160,7 @@ def _latency_hardware_keys(
     metadata: dict[str, Any],
     sol_keys: list[str],
     args: argparse.Namespace,
+    collection_manifest: dict[str, Any] | None = None,
 ) -> list[str]:
     if args.check_all_sol_latency:
         return sorted(sol_keys)
@@ -140,11 +176,11 @@ def _latency_hardware_keys(
         return sorted(matches)
 
     matches: set[str] = set()
-    for alias in _metadata_hardware_aliases(metadata):
+    for alias in _metadata_hardware_aliases(metadata, collection_manifest):
         matches.update(_match_hardware_alias(alias, sol_keys))
     # Public bundles need not retain trace provenance. Use exact baseline device
     # keys when available; per-shape lookup still requires a matching device.
-    for shape in (metadata.get("shapes") or {}).values():
+    for shape in _metadata_shape_entries(metadata).values():
         if isinstance(shape, dict):
             perf = shape.get("production_performance")
             if isinstance(perf, dict):
@@ -156,17 +192,37 @@ def _production_perf_us(
     metadata: dict[str, Any],
     shape_id: str,
     hardware_name: str,
+    collection_manifest: dict[str, Any] | None = None,
 ) -> float | None:
-    shapes = metadata.get("shapes")
-    if isinstance(shapes, dict):
-        shape_meta = shapes.get(shape_id)
-        if isinstance(shape_meta, dict):
-            perf = shape_meta.get("production_performance")
-            if isinstance(perf, dict):
+    shape_entries = _metadata_shape_entries(metadata)
+    shape_meta = shape_entries.get(shape_id)
+    if isinstance(shape_meta, dict):
+        perf = shape_meta.get("production_performance")
+        if isinstance(perf, dict):
+            if "performance_us" in perf:
+                hw_key = perf.get("hardware_key")
+                if isinstance(hw_key, str) and hw_key.strip():
+                    if not _match_hardware_alias(hw_key, [hardware_name]):
+                        return None
+                elif isinstance(collection_manifest, dict):
+                    col_hw = collection_manifest.get("hardware_profile_id")
+                    if (
+                        isinstance(col_hw, str)
+                        and col_hw.strip()
+                        and not _match_hardware_alias(col_hw, [hardware_name])
+                    ):
+                        return None
+                value = perf.get("performance_us")
+                if isinstance(value, (int, float)) and value > 0:
+                    return float(value)
+            else:
                 # Never compare one device's SOL with another device's latency.
-                if "performance_us" not in perf:
-                    perf = perf.get(hardware_name, {})
-                value = perf.get("performance_us") if isinstance(perf, dict) else None
+                device_perf = perf.get(hardware_name, {})
+                value = (
+                    device_perf.get("performance_us")
+                    if isinstance(device_perf, dict)
+                    else None
+                )
                 if isinstance(value, (int, float)) and value > 0:
                     return float(value)
 
@@ -340,6 +396,7 @@ def _check_sol_prod_ratio(
     roof_shapes: dict[str, Any],
     args: argparse.Namespace,
     issues: list[Issue],
+    collection_manifest: dict[str, Any] | None = None,
 ) -> None:
     for shape_id, shape_block in roof_shapes.items():
         if not isinstance(shape_block, dict):
@@ -351,12 +408,15 @@ def _check_sol_prod_ratio(
             metadata=metadata,
             sol_keys=[str(key) for key in sol],
             args=args,
+            collection_manifest=collection_manifest,
         )
         if not hw_keys:
             continue
 
         for hw_name in hw_keys:
-            perf_us = _production_perf_us(metadata, str(shape_id), hw_name)
+            perf_us = _production_perf_us(
+                metadata, str(shape_id), hw_name, collection_manifest
+            )
             if perf_us is None:
                 continue
             prod_ms = perf_us / 1000.0
@@ -404,10 +464,30 @@ def _check_sol_prod_ratio(
                 )
 
 
-def _operator_dirs(data_root: Path, selected: list[str] | None) -> list[Path]:
+def _operator_dirs(
+    data_root: Path,
+    selected: list[str] | None,
+    collections: list[str] | None = None,
+) -> tuple[list[Path], str]:
+    layout = detect_dataset_layout(data_root)
+    if layout == "v2":
+        collection_filter = set(collections) if collections else None
+        operator_filter = set(selected) if selected else None
+        bundles = iter_v2_appearances(data_root)
+        dirs: list[Path] = []
+        for bundle in bundles:
+            if collection_filter and bundle.collection_id not in collection_filter:
+                continue
+            if operator_filter and (
+                bundle.operator_id not in operator_filter
+                and bundle.display_id not in operator_filter
+            ):
+                continue
+            dirs.append(bundle.reference_dir)
+        return dirs, "v2"
     if selected:
-        return [data_root / name for name in selected]
-    return sorted(path for path in data_root.iterdir() if path.is_dir())
+        return [data_root / name for name in selected], "v1"
+    return sorted(path for path in data_root.iterdir() if path.is_dir()), "v1"
 
 
 def _check_operator(
@@ -417,7 +497,20 @@ def _check_operator(
     args: argparse.Namespace,
     issues: list[Issue],
 ) -> None:
-    operator = op_dir.name
+    collection_manifest: dict[str, Any] | None = None
+    if is_v2_appearance_dir(op_dir):
+        collection_dir = op_dir.resolve().parents[1]
+        operator = f"{collection_dir.name}/{op_dir.name}"
+        collection_path = collection_dir / "collection.json"
+        if collection_path.is_file():
+            try:
+                loaded_manifest = _load_json(collection_path)
+                if isinstance(loaded_manifest, dict):
+                    collection_manifest = loaded_manifest
+            except Exception:
+                collection_manifest = None
+    else:
+        operator = op_dir.name
     required = {
         "metadata": op_dir / "metadata.json",
         "roofline": op_dir / "roofline.json",
@@ -484,6 +577,7 @@ def _check_operator(
         roof_shapes=roof_shapes,
         args=args,
         issues=issues,
+        collection_manifest=collection_manifest,
     )
 
 
@@ -536,10 +630,16 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--data-root", type=Path, default=repo_root / "data")
     parser.add_argument("--hardware-dir", type=Path, default=repo_root / "configs" / "hardware")
     parser.add_argument(
+        "--collection",
+        action="append",
+        dest="collections",
+        help="V2 collection ID under --data-root/collections/. Repeat to check multiple.",
+    )
+    parser.add_argument(
         "--operator",
         action="append",
         dest="operators",
-        help="Operator directory name under --data-root. Repeat to check multiple operators.",
+        help="Operator ID (or <collection>/<operator> in V2) under --data-root. Repeatable.",
     )
     parser.add_argument(
         "--latency-hardware",
@@ -581,9 +681,12 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
 
-    op_dirs = _operator_dirs(args.data_root, args.operators)
+    op_dirs, layout = _operator_dirs(args.data_root, args.operators, args.collections)
     if not op_dirs:
-        parser.error(f"No operator directories found under {args.data_root}")
+        if layout == "v2" and not args.operators and not args.collections:
+            pass
+        else:
+            parser.error(f"No operator directories found under {args.data_root}")
     for op_dir in op_dirs:
         _check_operator(
             op_dir=op_dir,

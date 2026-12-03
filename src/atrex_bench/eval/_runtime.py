@@ -19,6 +19,29 @@ from typing import Any
 
 import torch
 
+from atrex_bench.dataset.resolver import (
+    ResolvedReferenceBundle,
+    is_v2_appearance_dir,
+    resolve_reference_bundle,
+)
+
+
+def resolve_runtime_bundle(
+    reference_path: Path,
+    bundle: ResolvedReferenceBundle | None = None,
+) -> ResolvedReferenceBundle | None:
+    """Resolve a V2/V1 bundle when *reference_path* is a bundle directory or *bundle* is given.
+
+    Returns ``None`` for plain single-file / V1 ``reference.py`` paths so callers
+    fall back to the classic sibling-file lookup (``reference_path.parent``).
+    """
+    if bundle is not None:
+        return bundle
+    if reference_path.is_dir():
+        if is_v2_appearance_dir(reference_path) or (reference_path / "reference.py").is_file():
+            return resolve_reference_bundle(reference_dir=reference_path, require_files=False)
+    return None
+
 
 @dataclass(frozen=True)
 class ShapeSpec:
@@ -338,6 +361,8 @@ def load_shape_call_inputs(
     input_module: ModuleType,
     shape: ShapeSpec,
     device: torch.device,
+    *,
+    metadata_path: Path | None = None,
 ) -> ModelInputs:
     """Build call inputs (ModelInputs) by invoking ``_make_inputs(**input_kwargs)``.
 
@@ -349,52 +374,68 @@ def load_shape_call_inputs(
     raw = input_module._make_inputs(**shape.input_kwargs)
     if not isinstance(raw, dict):
         raise TypeError(f"_make_inputs must return dict[str, Tensor], got {type(raw).__name__}")
-    return _prepare_call_inputs(input_module, raw, device)
+    return _prepare_call_inputs(input_module, raw, device, metadata_path=metadata_path)
 
 
-def _shape_description_from_metadata(op_dir: Path, shape_id: str) -> str:
+def _shape_description_from_metadata(op_dir_or_metadata: Path, shape_id: str) -> str:
     """Read a shape's description from metadata.json (not agent-visible).
 
-    Per docs/data_schema.md, ``description`` and provenance live in
-    ``metadata.json.shapes[shape_id]`` (kept out of the agent-visible
-    ``shapes.json``). The eval/report side runs in the repo, where metadata.json
-    is available, so the per-shape label is recovered here. Returns "" if absent.
+    Supports both V1 ``metadata.json["shapes"][shape_id]["description"]`` and
+    V2 ``metadata.json["cases"][shape_id]["description"]`` (or ``"label"``).
+    Returns ``""`` if absent.
     """
-    md_path = op_dir / "metadata.json"
+    md_path = (
+        op_dir_or_metadata
+        if op_dir_or_metadata.name == "metadata.json"
+        else op_dir_or_metadata / "metadata.json"
+    )
     if not md_path.is_file():
         return ""
     try:
         md = json.loads(md_path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         return ""
-    shapes = md.get("shapes")
-    if not isinstance(shapes, dict):
+    if not isinstance(md, dict):
         return ""
-    entry = shapes.get(shape_id)
-    if not isinstance(entry, dict):
-        return ""
-    return str(entry.get("description", ""))
+    for section_key in ("cases", "shapes"):
+        section = md.get(section_key)
+        if isinstance(section, dict):
+            entry = section.get(shape_id)
+            if isinstance(entry, dict):
+                desc = entry.get("description") or entry.get("label")
+                if desc:
+                    return str(desc)
+    return ""
 
 
-def load_shape_spec(reference_path: Path, shape_id: str = "0") -> ShapeSpec:
-    """Load one shape entry from shapes.json next to reference.py.
+def load_shape_spec(
+    reference_path: Path,
+    shape_id: str = "0",
+    *,
+    bundle: ResolvedReferenceBundle | None = None,
+) -> ShapeSpec:
+    """Load one shape entry from ``shape_cases.json`` (V2) or ``shapes.json`` (V1).
 
-    shapes.json is a dict keyed by string shape id. Each entry has
-    ``init_kwargs`` (dict or null) and ``input_kwargs`` (dict). The
-    ``description``/provenance live in metadata.json (not agent-visible) and are
-    recovered via ``_shape_description_from_metadata``. Returns a ShapeSpec that
-    encodes the lookup result; ``init_kwargs`` is coerced to an empty dict when
-    the source value is null (per schema §2.3).
+    Each entry has ``init_kwargs`` (dict or null) and ``input_kwargs`` (dict).
+    ``description``/provenance live in ``metadata.json`` (not agent-visible)
+    and are recovered via ``_shape_description_from_metadata``. ``init_kwargs``
+    is coerced to an empty dict when null.
 
-    Raises FileNotFoundError if shapes.json is missing; KeyError if the
+    Raises FileNotFoundError if the shape file is missing; KeyError if the
     shape_id is not declared; TypeError if the schema is malformed.
     """
-    shapes_path = reference_path.parent / "shapes.json"
+    resolved_bundle = resolve_runtime_bundle(reference_path, bundle=bundle)
+    if resolved_bundle is not None:
+        shapes_path = resolved_bundle.shapes_path
+        metadata_path = resolved_bundle.metadata_path
+    else:
+        shapes_path = reference_path.parent / "shapes.json"
+        metadata_path = reference_path.parent / "metadata.json"
     if not shapes_path.is_file():
-        raise FileNotFoundError(f"shapes.json not found next to {reference_path}")
+        raise FileNotFoundError(f"{shapes_path.name} not found for {reference_path}")
     raw = json.loads(shapes_path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
-        raise TypeError(f"shapes.json top level must be a dict: {shapes_path}")
+        raise TypeError(f"{shapes_path.name} top level must be a dict: {shapes_path}")
     if shape_id not in raw:
         raise KeyError(
             f"shape id {shape_id!r} not declared in {shapes_path} "
@@ -402,20 +443,20 @@ def load_shape_spec(reference_path: Path, shape_id: str = "0") -> ShapeSpec:
         )
     entry = raw[shape_id]
     if not isinstance(entry, dict):
-        raise TypeError(f"shapes.json[{shape_id!r}] must be a dict: {shapes_path}")
+        raise TypeError(f"{shapes_path.name}[{shape_id!r}] must be a dict: {shapes_path}")
     init_kwargs = entry.get("init_kwargs") or {}
     input_kwargs = entry.get("input_kwargs") or {}
     if not isinstance(init_kwargs, dict):
         raise TypeError(
-            f"shapes.json[{shape_id!r}].init_kwargs must be a dict or null: {shapes_path}"
+            f"{shapes_path.name}[{shape_id!r}].init_kwargs must be a dict or null: {shapes_path}"
         )
     if not isinstance(input_kwargs, dict):
         raise TypeError(
-            f"shapes.json[{shape_id!r}].input_kwargs must be a dict: {shapes_path}"
+            f"{shapes_path.name}[{shape_id!r}].input_kwargs must be a dict: {shapes_path}"
         )
     description = entry.get("description")
     if not description:
-        description = _shape_description_from_metadata(shapes_path.parent, shape_id)
+        description = _shape_description_from_metadata(metadata_path, shape_id)
     return ShapeSpec(
         shape_id=shape_id,
         description=str(description or ""),
@@ -429,17 +470,24 @@ def resolve_input_module(
     reference_module: ModuleType,
     *,
     module_prefix: str = "atrex_input",
+    bundle: ResolvedReferenceBundle | None = None,
 ) -> ModuleType:
     """Resolve the input provider module for a reference.
 
     Resolution order:
-        1. ``input.py`` next to reference_path (the new operator-directory layout).
-        2. ``reference_module`` itself if it still defines get_inputs and
-           get_init_inputs (legacy single-file pattern, kept so synthetic
-           test fixtures and ad-hoc estimate callers continue to work).
+        1. Resolved bundle ``input_path`` (collection-local ``input.py`` with
+           shared ``operators/<op>/input.py`` fallback in V2, or sibling
+           ``input.py`` in V1).
+        2. ``reference_module`` itself if it still defines ``get_inputs`` and
+           ``get_init_inputs`` (legacy single-file pattern).
         3. FileNotFoundError otherwise.
     """
-    input_path = reference_path.parent / "input.py"
+    resolved_bundle = resolve_runtime_bundle(reference_path, bundle=bundle)
+    input_path = (
+        resolved_bundle.input_path
+        if resolved_bundle is not None
+        else reference_path.parent / "input.py"
+    )
     if input_path.is_file():
         module = import_module_from_path(input_path, module_prefix)
         validate_input_module(module)
@@ -609,8 +657,15 @@ def flatten_outputs(value: Any, prefix: str = "output") -> list[tuple[str, torch
     raise TypeError(f"Unsupported output type: {type(value).__name__}")
 
 
-def infer_operator_id(reference_path: Path) -> str:
-    """Infer the operator id from the reference path."""
+def infer_operator_id(
+    reference_path: Path,
+    *,
+    bundle: ResolvedReferenceBundle | None = None,
+) -> str:
+    """Infer the operator id from a reference path or resolved bundle."""
+    resolved_bundle = resolve_runtime_bundle(reference_path, bundle=bundle)
+    if resolved_bundle is not None:
+        return resolved_bundle.operator_id
     if reference_path.name == "reference.py":
         return reference_path.parent.name
     return reference_path.stem
@@ -622,13 +677,21 @@ def prepare_model_inputs(raw_inputs: Any, device: torch.device) -> ModelInputs:
     return move_to_device(clone_model_inputs(normalized_inputs), device)
 
 
-def _prepare_call_inputs(module: ModuleType, raw: Any, device: torch.device) -> ModelInputs:
+def _prepare_call_inputs(
+    module: ModuleType,
+    raw: Any,
+    device: torch.device,
+    *,
+    metadata_path: Path | None = None,
+) -> ModelInputs:
     """Honor trusted benchmark factories that own mixed host/device placement."""
     source_file = getattr(module, "__file__", None)
-    metadata_path = Path(source_file).with_name("metadata.json") if source_file else None
+    resolved_metadata = metadata_path
+    if resolved_metadata is None and source_file:
+        resolved_metadata = Path(source_file).with_name("metadata.json")
     policy = "move"
-    if metadata_path is not None and metadata_path.is_file():
-        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    if resolved_metadata is not None and resolved_metadata.is_file():
+        metadata = json.loads(resolved_metadata.read_text(encoding="utf-8"))
         policy = (metadata.get("benchmark_contract") or {}).get("input_device_policy", "move")
     if policy == "preserve":
         return clone_model_inputs(normalize_model_inputs(raw))
@@ -815,37 +878,41 @@ def instantiate_model_pair(
     *,
     shape_id: str | None = None,
     candidate_timeout_s: int | float | None = None,
+    bundle: ResolvedReferenceBundle | None = None,
 ) -> LoadedModelPair:
     """Import reference/candidate modules and instantiate both models.
 
-    Auto-selects between two paths:
-
-    * **New schema** (docs/data_schema.md §3): when a sibling ``shapes.json``
-      exists, loads init_kwargs from it. Pass ``shape_id`` to pick a specific
-      entry; defaults to ``"0"`` (the first shape).
-    * **Legacy fallback**: when ``shapes.json`` is missing, reads init inputs
-      via ``input_module.get_init_inputs()``. Kept so synthetic test
-      references that bundle get_inputs/get_init_inputs in the reference
-      module keep working during the migration.
-
-    ``candidate_timeout_s`` bounds candidate-side import + instantiation
-    (notably flydsl's ``@kernel`` AOT compile). The reference is never
-    timed out. SIGALRM-based; for hangs inside C extensions (MLIR
-    compiler, wedged GPU sync) the caller's OS-level wall budget is the
-    actual catch-all.
+    Auto-selects between:
+    * **V2 / V1 directory schema**: when ``shape_cases.json`` (V2) or
+      ``shapes.json`` (V1) exists, loads ``init_kwargs`` from it. Pass
+      ``shape_id`` to pick a specific entry; defaults to ``"0"``.
+    * **Legacy single-file fallback**: when no shape file exists, reads init
+      inputs via ``input_module.get_init_inputs()``.
     """
     from atrex_bench.eval._timeout import candidate_timeout
 
-    reference_module = import_module_from_path(reference_path, f"{module_prefix}_reference")
+    resolved_bundle = resolve_runtime_bundle(reference_path, bundle=bundle)
+    actual_reference_path = (
+        resolved_bundle.reference_path if resolved_bundle is not None else reference_path
+    )
+    shapes_path = (
+        resolved_bundle.shapes_path
+        if resolved_bundle is not None
+        else reference_path.parent / "shapes.json"
+    )
+
+    reference_module = import_module_from_path(
+        actual_reference_path, f"{module_prefix}_reference"
+    )
     validate_reference_module(reference_module)
     input_module = resolve_input_module(
         reference_path,
         reference_module,
         module_prefix=f"{module_prefix}_input",
+        bundle=resolved_bundle,
     )
-    shapes_path = reference_path.parent / "shapes.json"
     if shapes_path.is_file():
-        shape = load_shape_spec(reference_path, shape_id or "0")
+        shape = load_shape_spec(reference_path, shape_id or "0", bundle=resolved_bundle)
         reference_init_inputs = load_shape_init_inputs(shape, device)
     else:
         reference_init_inputs = load_model_init_inputs(input_module, device)

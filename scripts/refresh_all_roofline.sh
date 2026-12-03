@@ -48,13 +48,14 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
 HW="${1:-configs/hardware/XPU-A.yaml}"
+DATA_DIR="${DATA_DIR:-data}"
 if [[ ! -f "$HW" ]]; then
   echo "Hardware yaml not found: $HW" >&2
   exit 2
 fi
 
 SKU_STEM="$(basename "$HW" .yaml)"
-LOG_DIR="logs"
+LOG_DIR="${LOG_DIR:-logs}"
 mkdir -p "$LOG_DIR"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 LOG_FILE="$LOG_DIR/roofline_${SKU_STEM}_${STAMP}.log"
@@ -65,10 +66,20 @@ SUMMARY_FILE="$LOG_DIR/roofline_${SKU_STEM}_${STAMP}.summary"
 # chunks and make it look hung).
 export PYTHONUNBUFFERED=1
 
+shopt -s nullglob
 ops=()
-for op in data/*/; do
-  ops+=("$op")
-done
+is_v2_layout=0
+if [[ -d "$DATA_DIR/collections" ]]; then
+  is_v2_layout=1
+  for op in "$DATA_DIR"/collections/*/operators/*/; do
+    ops+=("$op")
+  done
+else
+  for op in "$DATA_DIR"/*/; do
+    ops+=("$op")
+  done
+fi
+shopt -u nullglob
 total=${#ops[@]}
 
 ok_ops=()
@@ -223,7 +234,9 @@ def _actual_wq(input_kwargs: dict[str, Any], dtype_size: int) -> tuple[int, int,
 def main() -> None:
     op_dir = Path(sys.argv[1])
     roofline_path = op_dir / "roofline.json"
-    shapes_path = op_dir / "shapes.json"
+    shapes_path = op_dir / "shape_cases.json"
+    if not shapes_path.is_file():
+        shapes_path = op_dir / "shapes.json"
     roofline = _load_json(roofline_path)
     shape_defs = _load_json(shapes_path)
     dtype = _primary_dtype(op_dir)
@@ -284,16 +297,23 @@ for op in "${ops[@]}"; do
     break
   fi
   i=$((i + 1))
-  name="$(basename "$op")"
+  op_trimmed="${op%/}"
+  op_name="$(basename "$op_trimmed")"
+  if [[ $is_v2_layout -eq 1 ]]; then
+    rel_col="${op_trimmed#"$DATA_DIR"/collections/}"
+    display_name="${rel_col/\/operators\///}"
+  else
+    display_name="$op_name"
+  fi
   start_ts=$(date +%s)
-  printf '===== [%d/%d] %s =====\n' "$i" "$total" "$name" | tee -a "$LOG_FILE"
+  printf '===== [%d/%d] %s =====\n' "$i" "$total" "$display_name" | tee -a "$LOG_FILE"
 
-  if [[ "$name" == "unified_attention" ]]; then
-    refresh_unified_attention_actual_wq "$op" 2>&1 | tee -a "$LOG_FILE"
+  if [[ "$op_name" == "unified_attention" ]]; then
+    refresh_unified_attention_actual_wq "$op_trimmed" 2>&1 | tee -a "$LOG_FILE"
     prep_rc=${PIPESTATUS[0]}
     if [[ $prep_rc -eq 0 ]]; then
       python scripts/roofline.py \
-          --operator "$op" \
+          --operator "$op_trimmed" \
           --hardware "$HW" \
           --skip-wq 2>&1 | tee -a "$LOG_FILE"
       rc=${PIPESTATUS[0]}
@@ -302,7 +322,7 @@ for op in "${ops[@]}"; do
     fi
   else
     python scripts/roofline.py \
-        --operator "$op" \
+        --operator "$op_trimmed" \
         --hardware "$HW" \
         --estimate-device cuda 2>&1 | tee -a "$LOG_FILE"
     rc=${PIPESTATUS[0]}
@@ -311,20 +331,20 @@ for op in "${ops[@]}"; do
   elapsed=$(( $(date +%s) - start_ts ))
   case "$rc" in
     0)
-      ok_ops+=("$name")
+      ok_ops+=("$display_name")
       label="ok"
       ;;
     1)
-      partial_ops+=("$name")
+      partial_ops+=("$display_name")
       label="partial"
       ;;
     *)
-      hard_fail_ops+=("$name:rc=$rc")
+      hard_fail_ops+=("$display_name:rc=$rc")
       label="hard_fail"
       ;;
   esac
   printf '[%d/%d] %s rc=%d (%ds) [%s]\n' \
-      "$i" "$total" "$name" "$rc" "$elapsed" "$label" | tee -a "$LOG_FILE"
+      "$i" "$total" "$display_name" "$rc" "$elapsed" "$label" | tee -a "$LOG_FILE"
   echo | tee -a "$LOG_FILE"
 done
 

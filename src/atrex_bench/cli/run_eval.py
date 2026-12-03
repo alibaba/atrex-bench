@@ -29,6 +29,10 @@ from pathlib import Path
 
 import torch
 
+from atrex_bench.dataset.resolver import (
+    resolve_metadata_dtype,
+    resolve_reference_bundle,
+)
 from atrex_bench.eval import (
     CompileResult,
     CorrectnessCase,
@@ -140,6 +144,9 @@ _RUNNER_CONFIG_KEYS = frozenset(
         "ray_node_selector",
         "ray_namespace",
         "reference_dir",
+        "collection",
+        "operator",
+        "data_dir",
         "output",
         "checkpoint_dir",
         "atol",
@@ -946,23 +953,13 @@ def _run_subprocess_with_live_stderr(
 
 
 def _resolve_reference_bundle(reference_dir: Path) -> Path:
-    """Validate that reference_dir contains the new-schema 4 required files.
+    """Validate that reference_dir contains a complete V2 or V1 reference bundle.
 
-    Returns the resolved reference.py path. Raises FileNotFoundError when
+    Returns the resolved ``reference.py`` path. Raises FileNotFoundError when
     any required file is missing.
     """
-    if not reference_dir.is_dir():
-        raise FileNotFoundError(f"Reference directory not found: {reference_dir}")
-    required = [
-        reference_dir / "reference.py",
-        reference_dir / "input.py",
-        reference_dir / "shapes.json",
-        reference_dir / "metadata.json",
-    ]
-    for path in required:
-        if not path.is_file():
-            raise FileNotFoundError(f"Required reference file not found: {path}")
-    return reference_dir / "reference.py"
+    bundle = resolve_reference_bundle(reference_dir=reference_dir, require_files=True)
+    return bundle.reference_path
 
 
 def _validate_candidate_path(input_path: Path) -> Path:
@@ -975,7 +972,13 @@ def _validate_candidate_path(input_path: Path) -> Path:
 
 
 def _kernel_name(reference_dir: Path, input_path: Path) -> str:
-    """Operator name for artifact paths and kernel.name; defaults to dir name."""
+    """Operator artifact slug; uses ``<collection>__<operator>`` for V2 targets."""
+    if reference_dir.is_dir():
+        bundle = resolve_reference_bundle(
+            reference_dir=reference_dir, require_files=False
+        )
+        if bundle.is_v2:
+            return bundle.artifact_name
     if reference_dir.name:
         return reference_dir.name
     if input_path.stem:
@@ -989,22 +992,25 @@ def _kernel_name(reference_dir: Path, input_path: Path) -> str:
 
 
 def _load_metadata_json(reference_dir: Path) -> dict[str, object]:
-    """Load metadata.json next to reference.py.
+    """Load metadata.json for a V2 or V1 reference bundle.
 
     Tolerates a missing file by returning an empty dict so the pre-flight
     fallback payload (built before the worker even runs) can still describe
     the kernel block with ``id``/``dtype`` set to null.
     """
-    metadata_path = reference_dir / "metadata.json"
+    bundle = resolve_reference_bundle(reference_dir=reference_dir, require_files=False)
+    metadata_path = bundle.metadata_path
     if not metadata_path.is_file():
         return {}
     return json.loads(metadata_path.read_text(encoding="utf-8"))
 
 
 def _load_shapes_json(reference_dir: Path) -> dict[str, dict[str, object]]:
-    raw = json.loads((reference_dir / "shapes.json").read_text(encoding="utf-8"))
+    bundle = resolve_reference_bundle(reference_dir=reference_dir, require_files=False)
+    shapes_path = bundle.shapes_path
+    raw = json.loads(shapes_path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
-        raise TypeError(f"shapes.json top level must be a dict: {reference_dir / 'shapes.json'}")
+        raise TypeError(f"{shapes_path.name} top level must be a dict: {shapes_path}")
     return raw
 
 
@@ -1187,8 +1193,17 @@ def _build_environment(
 
 
 def _build_kernel(reference_dir: Path) -> dict[str, object]:
-    """Build the kernel block from metadata.json + dir name."""
+    """Build the kernel block from metadata.json + resolved bundle."""
+    bundle = resolve_reference_bundle(reference_dir=reference_dir, require_files=False)
     metadata = _load_metadata_json(reference_dir)
+    if bundle.is_v2:
+        return {
+            "name": bundle.operator_id,
+            "id": metadata.get("id") or bundle.display_id,
+            "collection": bundle.collection_id,
+            "operator": bundle.operator_id,
+            "dtype": resolve_metadata_dtype(metadata),
+        }
     return {
         "name": reference_dir.name,
         "id": metadata.get("id"),
@@ -1669,11 +1684,56 @@ def _archive_bundle(input_path: Path, reference_dir: Path, artifact_dir: Path) -
 
 
 def _archive_reference_bundle(reference_dir: Path, artifact_dir: Path) -> None:
-    """Copy reference.py + input.py + shapes.json + metadata.json to artifact_dir."""
-    for filename in ("reference.py", "input.py", "shapes.json", "metadata.json"):
-        source = reference_dir / filename
+    """Copy resolved V2 or V1 reference files into artifact_dir."""
+    bundle = resolve_reference_bundle(reference_dir=reference_dir, require_files=False)
+    files_to_copy = dict(bundle.required_eval_files())
+    if bundle.is_v2:
+        if bundle.collection_path is not None:
+            files_to_copy["collection.json"] = bundle.collection_path
+        if bundle.shape_range_path is not None:
+            files_to_copy["shape_range.json"] = bundle.shape_range_path
+    for filename, source in files_to_copy.items():
         if source.is_file():
             shutil.copy2(source, artifact_dir / filename)
+
+
+def _stage_abba_reference_bundle(reference_dir: Path, artifact_dir: Path) -> Path:
+    """Return an immutable staged reference_dir for ABBA leg executions.
+
+    V1 bundles are already staged directly in ``artifact_dir``. V2 bundles are
+    also snapshotted into a mini V2 tree under ``artifact_dir/_staged_v2`` so
+    every ABBA leg preserves V2 layout detection, ``kernel`` metadata, and
+    ``source_hashes`` provenance.
+    """
+    bundle = resolve_reference_bundle(reference_dir=reference_dir, require_files=False)
+    if not bundle.is_v2:
+        return artifact_dir
+    assert bundle.collection_id is not None
+    staged_root = artifact_dir / "_staged_v2"
+    staged_op_dir = staged_root / "operators" / bundle.operator_id
+    staged_collection_dir = staged_root / "collections" / bundle.collection_id
+    staged_appearance_dir = staged_collection_dir / "operators" / bundle.operator_id
+    staged_op_dir.mkdir(parents=True, exist_ok=True)
+    staged_appearance_dir.mkdir(parents=True, exist_ok=True)
+
+    if bundle.reference_path.is_file():
+        shutil.copy2(bundle.reference_path, staged_op_dir / "reference.py")
+    if bundle.collection_path is not None and bundle.collection_path.is_file():
+        shutil.copy2(bundle.collection_path, staged_collection_dir / "collection.json")
+    if bundle.input_path.is_file():
+        if bundle.input_path.parent == bundle.reference_path.parent:
+            shutil.copy2(bundle.input_path, staged_op_dir / "input.py")
+        else:
+            shutil.copy2(bundle.input_path, staged_appearance_dir / "input.py")
+    for source in (
+        bundle.shapes_path,
+        bundle.shape_range_path,
+        bundle.metadata_path,
+        bundle.roofline_path,
+    ):
+        if source is not None and source.is_file():
+            shutil.copy2(source, staged_appearance_dir / source.name)
+    return staged_appearance_dir
 
 
 def _manifest_file_entry(path: Path) -> dict[str, object]:
@@ -1694,9 +1754,12 @@ def _write_staging_manifest(
     worker_command: list[str],
 ) -> None:
     """Write a reproducibility manifest for the staged evaluation bundle."""
+    bundle = resolve_reference_bundle(reference_dir=reference_dir, require_files=False)
+    manifest_sources = dict(bundle.required_eval_files())
+    if bundle.is_v2 and bundle.collection_path is not None:
+        manifest_sources["collection.json"] = bundle.collection_path
     reference_files: dict[str, object] = {}
-    for filename in ("reference.py", "input.py", "shapes.json", "metadata.json"):
-        path = reference_dir / filename
+    for filename, path in manifest_sources.items():
         if path.is_file():
             reference_files[filename] = _manifest_file_entry(path)
     manifest = {
@@ -2104,7 +2167,8 @@ def _run_single_shape_main(
     a signal (GPU memory access fault, SIGABRT, OOM-killer, …) before the
     JSON is written, the parent synthesizes a failed result for the shape.
     """
-    reference_path = reference_dir / "reference.py"
+    bundle = resolve_reference_bundle(reference_dir=reference_dir, require_files=False)
+    reference_path = bundle.reference_dir if bundle.is_v2 else bundle.reference_path
     # Input artifacts are now {seed, format: "manual_seed"} stored inside
     # eval_result.json -- no per-case .pt files are written. The reference
     # implementations seed deterministically via deterministic_input_seed()
@@ -2368,7 +2432,8 @@ def _run_single_shape_torch_compile_main(
     shape_result_path: Path,
 ) -> None:
     """Benchmark torch.compile(reference) for one shape and emit JSON."""
-    reference_path = reference_dir / "reference.py"
+    bundle = resolve_reference_bundle(reference_dir=reference_dir, require_files=False)
+    reference_path = bundle.reference_dir if bundle.is_v2 else bundle.reference_path
 
     performance_result = benchmark_reference_torch_compile(
         reference_path,
@@ -2869,9 +2934,10 @@ def _initial_fallback_payload(
     eval_id: str,
 ) -> dict[str, object]:
     """Fallback payload used before any stage runs (e.g. pre-flight failure)."""
+    bundle = resolve_reference_bundle(reference_dir=reference_dir, require_files=False)
     shape_ids = (
         _shape_ids(reference_dir, runner_config.get("shape_ids"))
-        if (reference_dir / "shapes.json").is_file() else []
+        if bundle.shapes_path.is_file() else []
     )
     return _build_eval_payload(
         reference_dir=reference_dir,
@@ -2901,9 +2967,10 @@ def _initial_torch_compile_fallback_payload(
     eval_id: str,
 ) -> dict[str, object]:
     """Fallback payload for torch-compile reference mode before stages run."""
+    bundle = resolve_reference_bundle(reference_dir=reference_dir, require_files=False)
     shape_ids = (
         _shape_ids(reference_dir, runner_config.get("shape_ids"))
-        if (reference_dir / "shapes.json").is_file() else []
+        if bundle.shapes_path.is_file() else []
     )
     return _build_eval_payload(
         reference_dir=reference_dir,
@@ -3319,10 +3386,14 @@ def _write_abba_staging_manifest(
     runner_config: dict[str, object],
     environment: dict[str, object],
 ) -> None:
+    bundle = resolve_reference_bundle(reference_dir=reference_dir, require_files=False)
+    manifest_sources = dict(bundle.required_eval_files())
+    if bundle.is_v2 and bundle.collection_path is not None:
+        manifest_sources["collection.json"] = bundle.collection_path
     reference_files = {
-        filename: _manifest_file_entry(reference_dir / filename)
-        for filename in ("reference.py", "input.py", "shapes.json", "metadata.json")
-        if (reference_dir / filename).is_file()
+        filename: _manifest_file_entry(path)
+        for filename, path in manifest_sources.items()
+        if path.is_file()
     }
     manifest = {
         "baseline": _manifest_file_entry(baseline_path),
@@ -3418,7 +3489,7 @@ def _run_abba_eval_process(
         _archive_bundle(candidate_path, reference_dir, artifact_dir)
         staged_baseline_path = artifact_dir / "baseline.py"
         staged_candidate_path = artifact_dir / "candidate.py"
-        staged_reference_dir = artifact_dir
+        staged_reference_dir = _stage_abba_reference_bundle(reference_dir, artifact_dir)
         _write_abba_staging_manifest(
             artifact_dir=artifact_dir,
             baseline_path=staged_baseline_path,
@@ -4357,9 +4428,28 @@ def main() -> None:
         type=Path,
         default=None,
         help=(
-            "Directory containing reference.py, input.py, shapes.json, "
-            "metadata.json (and roofline.json). Required via CLI or config."
+            "V2 collection appearance directory (data/collections/<cid>/operators/<op>) "
+            "or legacy V1 operator directory containing reference.py, input.py, "
+            "shapes.json, and metadata.json."
         ),
+    )
+    parser.add_argument(
+        "--collection",
+        type=str,
+        default=None,
+        help="V2 collection ID (use together with --operator; alternative to --reference-dir).",
+    )
+    parser.add_argument(
+        "--operator",
+        type=str,
+        default=None,
+        help="V2 operator ID (use together with --collection; alternative to --reference-dir).",
+    )
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help="Dataset root directory used with --collection/--operator (default: data).",
     )
     parser.add_argument(
         "--output",
@@ -4720,6 +4810,31 @@ def main() -> None:
             cli_value=args.reference_dir,
             config=runner_file_config,
         )
+        args.collection = _resolve_runner_option(
+            "collection",
+            cli_value=args.collection,
+            config=runner_file_config,
+            default=None,
+        )
+        args.operator = _resolve_runner_option(
+            "operator",
+            cli_value=args.operator,
+            config=runner_file_config,
+            default=None,
+        )
+        args.data_dir = _resolve_path_option(
+            "data_dir",
+            cli_value=args.data_dir,
+            config=runner_file_config,
+        )
+        if args.collection is not None and (
+            not isinstance(args.collection, str) or not args.collection.strip()
+        ):
+            raise ValueError("collection must be a non-empty string")
+        if args.operator is not None and (
+            not isinstance(args.operator, str) or not args.operator.strip()
+        ):
+            raise ValueError("operator must be a non-empty string")
         args.shape_ids = _resolve_runner_option(
             "shape_ids", cli_value=args.shape_ids, config=runner_file_config, default=None
         )
@@ -4771,8 +4886,40 @@ def main() -> None:
             raise SystemExit("ABBA eval mode requires validation_mode=full.")
     elif args.baseline_input is not None:
         raise SystemExit("baseline_input requires eval_mode=abba.")
-    if args.reference_dir is None:
-        raise SystemExit("reference_dir is required via --reference-dir or config.")
+    has_v2_selectors = args.collection is not None or args.operator is not None
+    if has_v2_selectors:
+        if args.reference_dir is not None:
+            raise SystemExit(
+                "reference_dir cannot be combined with collection/operator selectors."
+            )
+        try:
+            resolved_bundle = resolve_reference_bundle(
+                collection=args.collection,
+                operator=args.operator,
+                data_dir=args.data_dir,
+                require_files=True,
+            )
+        except (FileNotFoundError, ValueError) as error:
+            raise SystemExit(str(error)) from error
+        args.reference_dir = resolved_bundle.reference_dir
+    elif args.reference_dir is None:
+        raise SystemExit(
+            "reference_dir is required via --reference-dir or config "
+            "(or specify collection + operator)."
+        )
+    else:
+        try:
+            resolved_bundle = resolve_reference_bundle(
+                reference_dir=args.reference_dir,
+                require_files=False,
+            )
+        except ValueError as error:
+            raise SystemExit(str(error)) from error
+    reference_contract_target = (
+        resolved_bundle.reference_dir
+        if resolved_bundle.is_v2
+        else resolved_bundle.reference_path
+    )
     try:
         if args.shape_ids is not None:
             args.shape_ids = _shape_ids(args.reference_dir, args.shape_ids)
@@ -4797,7 +4944,7 @@ def main() -> None:
     )
     try:
         metadata_controls_correctness = metadata_owns_correctness(
-            args.reference_dir / "reference.py"
+            reference_contract_target
         )
     except (OSError, TypeError, ValueError) as error:
         raise SystemExit(str(error)) from error
@@ -4823,7 +4970,7 @@ def main() -> None:
         # repeats the guard only for callers that bypass this CLI.
         args.num_correctness_cases = max(
             args.num_correctness_cases,
-            load_minimum_correctness_cases(args.reference_dir / "reference.py"),
+            load_minimum_correctness_cases(reference_contract_target),
         )
     except (OSError, TypeError, ValueError) as error:
         raise SystemExit(str(error)) from error
@@ -4964,6 +5111,9 @@ def main() -> None:
         value = getattr(args, name, None)
         if value is not None:
             distributed_config[name] = str(value) if isinstance(value, Path) else value
+    # args.reference_dir is already resolved from collection/operator when given.
+    for selector_key in ("collection", "operator", "data_dir"):
+        distributed_config.pop(selector_key, None)
     distributed_config["eval_mode"] = eval_mode
     distributed_config["clock_lock_mode"] = clock_lock_config.mode
     try:

@@ -5,14 +5,18 @@ Run it once, right after cloning, before generating:
 
     git clone <repo> && cd atrex-bench
     python scripts/cleanup_for_generation.py
-    python scripts/run_generate.py --operator fused_moe --backend triton
+    python scripts/run_generate.py --collection <cid> --operator <op> --backend triton
 
-It keeps only what the agent needs to turn a reference into a kernel — each
-operator's ``reference.py`` / ``input.py`` / ``shapes.json``, the ``prompt/``
-templates, and the generation runner — and deletes everything else
-(``metadata.json``, ``roofline.json``, ``configs/``, the evaluator, ``tests/``,
-``site/``, the README, and the ``.git`` history) so provenance and SOL targets
-cannot leak.
+It keeps only what the agent needs to turn a reference into a kernel:
+  * V2 layout: ``data/operators/<op>/{reference.py,input.py}`` and
+    ``data/collections/<cid>/operators/<op>/{input.py,shape_range.json}``
+  * Legacy V1 layout: ``data/<op>/{reference.py,input.py,shapes.json}``
+  * ``prompt/`` templates and the minimal generation runner
+
+Everything else — including ``shape_cases.json``, ``collection.json``,
+``metadata.json``, ``roofline.json``, ``solution.py``, ``schemas/``,
+``configs/``, the evaluator, ``tests/``, ``site/``, docs, and ``.git/`` — is
+deleted so evaluation cases, provenance, and SOL targets cannot leak.
 
 Destructive and irreversible. It strips its own checkout, so run it on a clone
 used only for generation, never on the repo you evaluate from.
@@ -34,10 +38,14 @@ KEEP_FILES = {
     "scripts/view_trace.py",
     "scripts/cleanup_for_generation.py",
     "src/atrex_bench/__init__.py",
+    "src/atrex_bench/dataset/__init__.py",
+    "src/atrex_bench/dataset/resolver.py",
     "src/atrex_bench/generate.py",
     "src/atrex_bench/utils.py",
 }
-KEEP_OP_FILES = {"reference.py", "input.py", "shapes.json"}
+KEEP_V1_OP_FILES = {"reference.py", "input.py", "shapes.json"}
+KEEP_V2_SHARED_OP_FILES = {"reference.py", "input.py"}
+KEEP_V2_APPEARANCE_FILES = {"input.py", "shape_range.json"}
 
 
 def is_kept(rel: Path) -> bool:
@@ -47,7 +55,26 @@ def is_kept(rel: Path) -> bool:
         return True
     if parts and parts[0] == "prompt":
         return True
-    return len(parts) == 3 and parts[0] == "data" and parts[2] in KEEP_OP_FILES
+    if not parts or parts[0] != "data":
+        return False
+    # V2 shared operator definitions: data/operators/<op>/{reference.py,input.py}
+    if len(parts) == 4 and parts[1] == "operators" and parts[3] in KEEP_V2_SHARED_OP_FILES:
+        return True
+    # V2 collection appearances: data/collections/<cid>/operators/<op>/{input.py,shape_range.json}
+    # shape_cases.json, metadata.json, roofline.json, collection.json, solution.py are deleted.
+    if (
+        len(parts) == 6
+        and parts[1] == "collections"
+        and parts[3] == "operators"
+        and parts[5] in KEEP_V2_APPEARANCE_FILES
+    ):
+        return True
+    # Legacy V1 flat operator layout: data/<op>/{reference.py,input.py,shapes.json}
+    return (
+        len(parts) == 3
+        and parts[1] not in {"operators", "collections"}
+        and parts[2] in KEEP_V1_OP_FILES
+    )
 
 
 def main() -> None:

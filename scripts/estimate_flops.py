@@ -6,6 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
+from atrex_bench.dataset.resolver import resolve_reference_bundle
 from atrex_bench.eval.flops import FlopEstimateResult, estimate_theoretical_flops
 from atrex_bench.utils import save_json
 
@@ -71,8 +72,26 @@ def main() -> int:
     parser.add_argument(
         "--reference",
         type=Path,
-        required=True,
-        help="Path to reference.py",
+        default=None,
+        help="Path to reference.py or a V2 collection appearance directory",
+    )
+    parser.add_argument(
+        "--collection",
+        type=str,
+        default=None,
+        help="V2 collection ID (use together with --operator instead of --reference)",
+    )
+    parser.add_argument(
+        "--operator",
+        type=str,
+        default=None,
+        help="V2 operator ID (use together with --collection instead of --reference)",
+    )
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=Path("data"),
+        help="Dataset root directory for --collection/--operator (default: data)",
     )
     parser.add_argument(
         "--device",
@@ -96,17 +115,34 @@ def main() -> int:
         type=str,
         default="0",
         help=(
-            "Which shape from shapes.json (next to --reference) to use. "
-            "Defaults to '0' for backward compatibility."
+            "Which shape from shape_cases.json (V2) or shapes.json (V1) to use. "
+            "Defaults to '0'."
         ),
     )
     args = parser.parse_args()
 
+    bundle = None
+    if args.collection is not None or args.operator is not None:
+        if args.reference is not None:
+            parser.error("--reference cannot be combined with --collection/--operator")
+        bundle = resolve_reference_bundle(
+            collection=args.collection,
+            operator=args.operator,
+            data_dir=args.data_dir,
+            require_files=True,
+        )
+        reference_target = bundle.reference_dir
+    elif args.reference is not None:
+        reference_target = args.reference
+    else:
+        parser.error("Either --reference or (--collection and --operator) is required")
+
     result = estimate_theoretical_flops(
-        args.reference,
+        reference_target,
         device=args.device,
         strict=args.strict,
         shape_id=args.shape_id,
+        bundle=bundle,
     )
     payload = _build_summary_payload(result, verbose=args.verbose)
     if args.output is not None:
