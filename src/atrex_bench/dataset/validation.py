@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import ipaddress
 import json
 import math
 import re
@@ -12,13 +13,27 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 
 OPERATOR_ID_RE = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$")
 COLLECTION_ID_RE = re.compile(r"^[a-z0-9]+(?:_[a-z0-9]+)+$")
+SHAPE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _LEGACY_CONTENT_DIR_RE = re.compile(r"^collection-[0-9a-f]{12}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_VALID_BOTTLENECKS = {"compute", "memory", "balanced", "no_compute", "communication"}
+_EMBEDDED_PRIVATE_RE = re.compile(
+    r"(?:^|[\s\"'(])(?:/(?:Users|home|root|etc|var|opt)/|~/|[A-Za-z]:[\\/])"
+    r"|alibaba-inc\.com|\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}"
+    r"|192\.168\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3}"
+    r"|127\.0\.0\.1)\b",
+    re.IGNORECASE,
+)
+_MAX_INVARIANT_LEN = 512
+_MAX_INVARIANT_NODES = 128
+_MAX_INVARIANT_DEPTH = 16
+_MAX_INVARIANT_COLLECTION = 10_000
 
 _TOP_LEVEL_ALLOWED = {"operators", "collections", "README.md", ".gitkeep"}
 _OPERATOR_REQUIRED_FILES = {"reference.py"}
@@ -210,23 +225,69 @@ def _safe_entries(path: Path) -> list[Path]:
     ]
 
 
+def _is_safe_public_https_url(value: str) -> bool:
+    if not value.startswith("https://") or "\\" in value or "%2e" in value.lower():
+        return False
+    parsed = urlsplit(value)
+    if parsed.scheme != "https" or not parsed.hostname:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if ".." in parsed.path.split("/"):
+        return False
+    host = parsed.hostname.lower().rstrip(".")
+    if (
+        host in {"localhost"}
+        or host.endswith((".local", ".internal", ".corp", ".lan", ".alibaba-inc.com"))
+        or host == "alibaba-inc.com"
+    ):
+        return False
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return "." in host
+    return False
+
+
 def _reject_private_values(
     value: object,
     path: Path,
     field: str = "",
     *,
-    allow_public_https: bool = False,
+    allow_input_artifact_url: bool = False,
+    _path_trail: tuple[str, ...] = (),
 ) -> None:
     if isinstance(value, Mapping):
         for key, child in value.items():
             key_str = str(key)
-            next_allow = allow_public_https or (field == "input_artifact" and key_str == "url")
-            _reject_private_values(child, path, key_str, allow_public_https=next_allow)
+            _reject_private_values(
+                key_str, path, field or key_str, allow_input_artifact_url=False
+            )
+            _reject_private_values(
+                child,
+                path,
+                key_str,
+                allow_input_artifact_url=allow_input_artifact_url,
+                _path_trail=(*_path_trail, key_str),
+            )
     elif isinstance(value, list):
         for child in value:
-            _reject_private_values(child, path, field, allow_public_https=allow_public_https)
+            _reject_private_values(
+                child,
+                path,
+                field,
+                allow_input_artifact_url=allow_input_artifact_url,
+                _path_trail=_path_trail,
+            )
     elif isinstance(value, str):
-        if allow_public_https and value.startswith("https://") and ".." not in value.split("/"):
+        in_artifact_url = (
+            allow_input_artifact_url
+            and len(_path_trail) == 4
+            and _path_trail[0] == "cases"
+            and _path_trail[2] == "input_artifact"
+            and _path_trail[3] == "url"
+        )
+        if in_artifact_url and _is_safe_public_https_url(value):
             return
         path_parts = value.replace("\\", "/").split("/")
         looks_private = (
@@ -234,6 +295,7 @@ def _reject_private_values(
             or "://" in value
             or ".." in path_parts
             or re.match(r"^[A-Za-z]:[\\/]", value) is not None
+            or _EMBEDDED_PRIVATE_RE.search(value) is not None
         )
         if looks_private:
             _fail(
@@ -334,27 +396,33 @@ def _operator_contract(
     except LookupError as exc:
         _fail("invalid_operator_source", operator_dir, str(exc))
     input_parameters, required_inputs = _parameters(make_inputs)
-    forward_parameters, _ = _parameters(forward, drop_self=True)
+    input_has_varkw = make_inputs.args.kwarg is not None
+    forward_parameters, required_forward = _parameters(forward, drop_self=True)
     try:
         constructor = _function(reference_tree, "__init__", class_name="Model")
     except LookupError:
         init_parameters: set[str] = set()
         required_init: set[str] = set()
+        init_has_varkw = False
     else:
         init_parameters, required_init = _parameters(constructor, drop_self=True)
+        init_has_varkw = constructor.args.kwarg is not None
     returned = _returned_dict_keys(make_inputs)
-    if returned is not None and returned != forward_parameters:
+    if returned is not None and not (required_forward <= returned <= forward_parameters):
         _fail(
             "abi_incompatible_false_sharing",
             operator_dir,
             "input.py returned keys do not match Model.forward parameters: "
-            f"{sorted(returned)} != {sorted(forward_parameters)}",
+            f"{sorted(returned)} vs required={sorted(required_forward)} "
+            f"all={sorted(forward_parameters)}",
         )
     contract = {
         "input_parameters": input_parameters,
         "required_inputs": required_inputs,
+        "input_has_varkw": input_has_varkw,
         "init_parameters": init_parameters,
         "required_init": required_init,
+        "init_has_varkw": init_has_varkw,
         "forward_parameters": forward_parameters,
         "mutated_parameters": _mutated_parameters(forward) & forward_parameters,
     }
@@ -368,7 +436,11 @@ def _normalize_hw_id(name: str) -> str:
 
 def _load_hardware_profile_ids(hardware_dir: Path) -> set[str]:
     if not hardware_dir.is_dir():
-        return set()
+        _fail(
+            "missing_hardware_dir",
+            hardware_dir,
+            f"hardware profile directory not found: {hardware_dir}",
+        )
     ids: set[str] = set()
     for yaml_path in sorted(hardware_dir.glob("*.yaml")):
         ids.add(_normalize_hw_id(yaml_path.stem))
@@ -508,43 +580,281 @@ def _validate_collection(
         _fail("invalid_collection", path, "source has missing or unexpected fields")
     if not isinstance(source["kind"], str) or not source["kind"].strip():
         _fail("invalid_collection", path, "source.kind must be a non-empty string")
-    if "manifest_sha256" in source and not _SHA256_RE.fullmatch(str(source["manifest_sha256"])):
+    if "manifest_sha256" in source and (
+        not isinstance(source["manifest_sha256"], str)
+        or not _SHA256_RE.fullmatch(source["manifest_sha256"])
+    ):
         _fail("invalid_collection", path, "source.manifest_sha256 is invalid")
+    for obj_field in ("shape_observation", "deployment_snapshot"):
+        if obj_field in source and not isinstance(source[obj_field], Mapping):
+            _fail("invalid_collection", path, f"source.{obj_field} must be an object")
+
+
+def _is_number(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float))
+
+
+def _is_nonneg_int(value: object) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _json_eq(left: object, right: object) -> bool:
+    if isinstance(left, bool) or isinstance(right, bool):
+        return type(left) is bool and type(right) is bool and left == right
+    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+        return left == right
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(_json_eq(a, b) for a, b in zip(left, right))
+    if isinstance(left, Mapping) and isinstance(right, Mapping):
+        return set(left) == set(right) and all(_json_eq(left[k], right[k]) for k in left)
+    return type(left) is type(right) and left == right
+
+
+def _eval_invariant_node(
+    node: ast.AST,
+    context: Mapping[str, Any],
+    path: Path,
+    depth: int,
+) -> Any:
+    if depth > _MAX_INVARIANT_DEPTH:
+        _fail("invalid_shape_invariant", path, "invariant expression nesting too deep")
+    if isinstance(node, ast.Expression):
+        return _eval_invariant_node(node.body, context, path, depth + 1)
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, (str, bytes)) and len(node.value) > _MAX_INVARIANT_LEN:
+            _fail("invalid_shape_invariant", path, "constant literal too large")
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id not in context:
+            _fail("invalid_shape_invariant", path, f"unknown name: {node.id}")
+        return context[node.id]
+    if isinstance(node, ast.List):
+        return [_eval_invariant_node(elt, context, path, depth + 1) for elt in node.elts]
+    if isinstance(node, ast.Tuple):
+        return tuple(_eval_invariant_node(elt, context, path, depth + 1) for elt in node.elts)
+    if isinstance(node, ast.UnaryOp):
+        operand = _eval_invariant_node(node.operand, context, path, depth + 1)
+        if isinstance(node.op, ast.Not):
+            return not operand
+        if isinstance(node.op, ast.USub):
+            if not _is_number(operand):
+                _fail("invalid_shape_invariant", path, "unary '-' requires a numeric operand")
+            return -operand
+        _fail("invalid_shape_invariant", path, f"forbidden unary op {type(node.op).__name__}")
+    if isinstance(node, ast.BoolOp):
+        if isinstance(node.op, ast.And):
+            val: Any = True
+            for child in node.values:
+                val = _eval_invariant_node(child, context, path, depth + 1)
+                if not val:
+                    return val
+            return val
+        if isinstance(node.op, ast.Or):
+            val = False
+            for child in node.values:
+                val = _eval_invariant_node(child, context, path, depth + 1)
+                if val:
+                    return val
+            return val
+        _fail("invalid_shape_invariant", path, f"forbidden bool op {type(node.op).__name__}")
+    if isinstance(node, ast.BinOp):
+        left = _eval_invariant_node(node.left, context, path, depth + 1)
+        right = _eval_invariant_node(node.right, context, path, depth + 1)
+        if not (_is_number(left) and _is_number(right)):
+            _fail("invalid_shape_invariant", path, "arithmetic requires numeric operands")
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        if isinstance(node.op, ast.FloorDiv):
+            return left // right
+        if isinstance(node.op, ast.Mod):
+            return left % right
+        _fail("invalid_shape_invariant", path, f"forbidden binary op {type(node.op).__name__}")
+    if isinstance(node, ast.Compare):
+        left = _eval_invariant_node(node.left, context, path, depth + 1)
+        for op, comparator in zip(node.ops, node.comparators):
+            right = _eval_invariant_node(comparator, context, path, depth + 1)
+            if isinstance(op, ast.Eq):
+                ok = left == right
+            elif isinstance(op, ast.NotEq):
+                ok = left != right
+            elif isinstance(op, ast.Lt):
+                ok = left < right
+            elif isinstance(op, ast.LtE):
+                ok = left <= right
+            elif isinstance(op, ast.Gt):
+                ok = left > right
+            elif isinstance(op, ast.GtE):
+                ok = left >= right
+            elif isinstance(op, ast.In):
+                ok = left in right
+            elif isinstance(op, ast.NotIn):
+                ok = left not in right
+            else:
+                _fail("invalid_shape_invariant", path, f"forbidden compare {type(op).__name__}")
+            if not ok:
+                return False
+            left = right
+        return True
+    if isinstance(node, ast.Subscript):
+        target = _eval_invariant_node(node.value, context, path, depth + 1)
+        index = _eval_invariant_node(node.slice, context, path, depth + 1)
+        return target[index]
+    if isinstance(node, ast.Call):
+        if (
+            not isinstance(node.func, ast.Name)
+            or node.func.id not in _INVARIANT_FUNCTIONS
+            or node.keywords
+        ):
+            _fail("invalid_shape_invariant", path, "forbidden call")
+        fn = _INVARIANT_FUNCTIONS[node.func.id]
+        args = [_eval_invariant_node(arg, context, path, depth + 1) for arg in node.args]
+        for arg in args:
+            if isinstance(arg, (list, tuple, set, Mapping, str)) and (
+                len(arg) > _MAX_INVARIANT_COLLECTION
+            ):
+                _fail("invalid_shape_invariant", path, "collection size exceeds invariant limit")
+        return fn(*args)
+    _fail("invalid_shape_invariant", path, f"forbidden node {type(node).__name__}")
+
+
+def _is_valid_subscript_slice(slice_node: ast.AST) -> bool:
+    if isinstance(slice_node, ast.Constant):
+        return True
+    return (
+        isinstance(slice_node, ast.UnaryOp)
+        and isinstance(slice_node.op, ast.USub)
+        and isinstance(slice_node.operand, ast.Constant)
+        and type(slice_node.operand.value) is int
+    )
 
 
 def _validate_invariant(expression: str, context: Mapping[str, Any], path: Path) -> None:
+    if len(expression) > _MAX_INVARIANT_LEN:
+        _fail("invalid_shape_invariant", path, "invariant expression exceeds length limit")
     try:
         tree = ast.parse(expression, mode="eval")
     except SyntaxError as exc:
         _fail("invalid_shape_invariant", path, str(exc))
-    for node in ast.walk(tree):
+    nodes = list(ast.walk(tree))
+    if len(nodes) > _MAX_INVARIANT_NODES:
+        _fail("invalid_shape_invariant", path, "invariant expression exceeds AST node limit")
+    for node in nodes:
         if type(node) not in _ALLOWED_INVARIANT_NODES:
             _fail("invalid_shape_invariant", path, f"forbidden node {type(node).__name__}")
         if isinstance(node, ast.Call) and (
-            not isinstance(node.func, ast.Name) or node.func.id not in _INVARIANT_FUNCTIONS
+            not isinstance(node.func, ast.Name)
+            or node.func.id not in _INVARIANT_FUNCTIONS
+            or node.keywords
         ):
             _fail("invalid_shape_invariant", path, "forbidden call")
-        if isinstance(node, ast.Subscript) and not isinstance(node.slice, ast.Constant):
+        if isinstance(node, ast.Subscript) and not _is_valid_subscript_slice(node.slice):
             _fail("invalid_shape_invariant", path, "subscript must use a constant")
-    names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
-    unknown = names - set(context) - set(_INVARIANT_FUNCTIONS)
+    call_func_nodes = {id(n.func) for n in nodes if isinstance(n, ast.Call)}
+    var_names = {
+        n.id for n in nodes if isinstance(n, ast.Name) and id(n) not in call_func_nodes
+    }
+    unknown = var_names - set(context)
     if unknown:
         _fail("invalid_shape_invariant", path, f"unknown names: {sorted(unknown)}")
     try:
-        result = eval(  # noqa: S307 - AST nodes and globals are strictly restricted above.
-            compile(tree, str(path), "eval"),
-            {"__builtins__": {}},
-            {**_INVARIANT_FUNCTIONS, **context},
-        )
+        result = _eval_invariant_node(tree, context, path, depth=0)
+    except ValidationError:
+        raise
     except Exception as exc:
         _fail("invalid_shape_invariant", path, f"evaluation failed: {exc}")
     if result is not True:
         _fail("invalid_shape_invariant", path, f"invariant is not true: {expression}")
 
 
+_DOMAIN_SPEC_ALLOWED_KEYS = {
+    "type",
+    "min",
+    "max",
+    "values",
+    "length",
+    "min_length",
+    "max_length",
+    "items",
+    "positions",
+    "properties",
+    "required",
+}
+_VALID_RANGE_TYPES = {"null", "integer", "number", "boolean", "string", "array", "object"}
+
+
+def _validate_value_spec(spec: object, path: Path) -> None:
+    if not isinstance(spec, Mapping):
+        return
+    has_type = "type" in spec
+    has_one_of = "one_of" in spec
+    if has_type and has_one_of:
+        _fail("invalid_shape_range", path, "domain_spec cannot set both 'type' and 'one_of'")
+    if has_one_of:
+        if set(spec) != {"one_of"}:
+            _fail("invalid_shape_range", path, "one_of domain_spec allows no sibling keys")
+        choices = spec["one_of"]
+        if not isinstance(choices, list) or not choices:
+            _fail("invalid_shape_range", path, "one_of must be a non-empty list")
+        for choice in choices:
+            _validate_value_spec(choice, path)
+        return
+    if not has_type:
+        for child in spec.values():
+            _validate_value_spec(child, path)
+        return
+    extra = set(spec) - _DOMAIN_SPEC_ALLOWED_KEYS
+    if extra:
+        _fail("invalid_shape_range", path, f"unexpected domain_spec keys: {sorted(extra)}")
+    kind = spec["type"]
+    if kind not in _VALID_RANGE_TYPES:
+        _fail("invalid_shape_range", path, f"unsupported range type {kind!r}")
+    for bound in ("min", "max"):
+        if bound in spec and not _is_number(spec[bound]):
+            _fail("invalid_shape_range", path, f"domain_spec.{bound} must be numeric")
+    if "values" in spec:
+        vals = spec["values"]
+        if not isinstance(vals, list) or not vals:
+            _fail("invalid_shape_range", path, "domain_spec.values must be a non-empty list")
+    if "length" in spec:
+        ls = spec["length"]
+        if isinstance(ls, Mapping):
+            if set(ls) - {"min", "max"}:
+                _fail("invalid_shape_range", path, "domain_spec.length allows only min/max")
+            for k in ("min", "max"):
+                if k in ls and not _is_nonneg_int(ls[k]):
+                    _fail("invalid_shape_range", path, f"length.{k} must be non-negative int")
+        elif not _is_nonneg_int(ls):
+            _fail("invalid_shape_range", path, "domain_spec.length must be int or {min,max}")
+    for lk in ("min_length", "max_length"):
+        if lk in spec and not _is_nonneg_int(spec[lk]):
+            _fail("invalid_shape_range", path, f"domain_spec.{lk} must be non-negative int")
+    if "items" in spec:
+        _validate_value_spec(spec["items"], path)
+    if "positions" in spec:
+        positions = spec["positions"]
+        if not isinstance(positions, list):
+            _fail("invalid_shape_range", path, "domain_spec.positions must be a list")
+        for pos in positions:
+            _validate_value_spec(pos, path)
+    if "properties" in spec:
+        props = spec["properties"]
+        if not isinstance(props, Mapping):
+            _fail("invalid_shape_range", path, "domain_spec.properties must be an object")
+        for child in props.values():
+            _validate_value_spec(child, path)
+    if "required" in spec:
+        req = spec["required"]
+        if not isinstance(req, list) or not all(isinstance(k, str) for k in req):
+            _fail("invalid_shape_range", path, "domain_spec.required must be a string list")
+
+
 def _matches(value: object, spec: object, path: Path) -> bool:
     if not isinstance(spec, Mapping):
-        return value == spec
+        return _json_eq(value, spec)
     if "type" not in spec and "one_of" not in spec:
         return (
             isinstance(value, Mapping)
@@ -566,24 +876,28 @@ def _matches(value: object, spec: object, path: Path) -> bool:
             return False
         if "max" in spec and value > spec["max"]:
             return False
-        return "values" not in spec or value in spec["values"]
+        return "values" not in spec or any(_json_eq(value, item) for item in spec["values"])
     if kind == "number":
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
+        if not _is_number(value):
             return False
         if "min" in spec and value < spec["min"]:
             return False
         if "max" in spec and value > spec["max"]:
             return False
-        return "values" not in spec or value in spec["values"]
+        return "values" not in spec or any(_json_eq(value, item) for item in spec["values"])
     if kind == "boolean":
-        return isinstance(value, bool) and ("values" not in spec or value in spec["values"])
+        return isinstance(value, bool) and (
+            "values" not in spec or any(_json_eq(value, item) for item in spec["values"])
+        )
     if kind == "string":
-        return isinstance(value, str) and ("values" not in spec or value in spec["values"])
+        return isinstance(value, str) and (
+            "values" not in spec or any(_json_eq(value, item) for item in spec["values"])
+        )
     if kind == "array":
         if not isinstance(value, list):
             return False
         length_spec = spec.get("length")
-        if isinstance(length_spec, int):
+        if type(length_spec) is int:
             if len(value) != length_spec:
                 return False
         elif isinstance(length_spec, Mapping):
@@ -600,7 +914,9 @@ def _matches(value: object, spec: object, path: Path) -> bool:
             if not isinstance(positions, list) or len(positions) != len(value):
                 return False
             return all(_matches(item, pos_spec, path) for item, pos_spec in zip(value, positions))
-        return all(_matches(item, spec.get("items", item), path) for item in value)
+        if "items" not in spec:
+            return True
+        return all(_matches(item, spec["items"], path) for item in value)
     if kind == "object":
         properties = spec.get("properties")
         if not isinstance(properties, Mapping):
@@ -617,6 +933,31 @@ def _matches(value: object, spec: object, path: Path) -> bool:
     _fail("invalid_shape_range", path, f"unsupported range type {kind!r}")
 
 
+def _validate_kwargs_spec_structure(
+    kwargs_spec: object,
+    path: Path,
+    field: str,
+    *,
+    allow_null: bool = False,
+) -> None:
+    if kwargs_spec is None and allow_null:
+        return
+    if not isinstance(kwargs_spec, Mapping):
+        _fail("invalid_shape_range", path, f"{field} must be an object")
+    for child in kwargs_spec.values():
+        _validate_value_spec(child, path)
+
+
+def _match_kwargs_mapping(
+    actual: Mapping[str, Any],
+    spec_map: Mapping[str, Any],
+    path: Path,
+) -> bool:
+    if set(actual) != set(spec_map):
+        return False
+    return all(_matches(actual[key], spec_map[key], path) for key in spec_map)
+
+
 def _validate_shape_range(
     shape_id: str,
     case: Mapping[str, Any],
@@ -626,6 +967,12 @@ def _validate_shape_range(
     _require_keys(
         shape_range, {"init_kwargs", "input_kwargs", "cross_field_invariants"}, path, exact=True
     )
+    _validate_kwargs_spec_structure(
+        shape_range["init_kwargs"], path, "init_kwargs", allow_null=True
+    )
+    _validate_kwargs_spec_structure(
+        shape_range["input_kwargs"], path, "input_kwargs", allow_null=False
+    )
     _require_keys(case, {"init_kwargs", "input_kwargs"}, path, exact=True)
     init = case["init_kwargs"]
     inputs = case["input_kwargs"]
@@ -634,13 +981,15 @@ def _validate_shape_range(
     if not isinstance(inputs, Mapping):
         _fail("invalid_shape_case", path, f"{shape_id}.input_kwargs must be an object")
     init_spec = shape_range["init_kwargs"]
-    if init is None and init_spec == {}:
+    if init is None and (init_spec is None or init_spec == {}):
         init_ok = True
     elif init == {} and init_spec is None:
         init_ok = True
+    elif isinstance(init, Mapping) and isinstance(init_spec, Mapping):
+        init_ok = _match_kwargs_mapping(init, init_spec, path)
     else:
-        init_ok = _matches(init, init_spec, path)
-    if not init_ok or not _matches(inputs, shape_range["input_kwargs"], path):
+        init_ok = False
+    if not init_ok or not _match_kwargs_mapping(inputs, shape_range["input_kwargs"], path):
         _fail("shape_outside_range", path, f"Shape {shape_id} is outside shape_range")
     context = {**(init or {}), **inputs, "init_kwargs": init or {}, "input_kwargs": inputs}
     invariants = shape_range["cross_field_invariants"]
@@ -935,6 +1284,26 @@ def _validate_roofline(path: Path, roofline: Mapping[str, Any], cases: Mapping[s
                 isinstance(q_val, bool) or not isinstance(q_val, (int, float)) or q_val < 0
             ):
                 _fail("invalid_roofline", path, f"invalid {q_key} for {shape_id}")
+        if "SOL_time_ms" in entry and entry["SOL_time_ms"] is not None:
+            sol_map = entry["SOL_time_ms"]
+            if not isinstance(sol_map, Mapping):
+                _fail("invalid_roofline", path, f"shapes[{shape_id!r}].SOL_time_ms must be object")
+            for sku, sol_val in sol_map.items():
+                if not isinstance(sku, str) or not sku.strip():
+                    _fail("invalid_roofline", path, f"invalid SOL_time_ms key for {shape_id}")
+                if sol_val is not None and (not _is_number(sol_val) or sol_val < 0):
+                    _fail(
+                        "invalid_roofline",
+                        path,
+                        f"invalid SOL_time_ms[{sku!r}] for {shape_id}",
+                    )
+        if "bottleneck" in entry and entry["bottleneck"] is not None:
+            if entry["bottleneck"] not in _VALID_BOTTLENECKS:
+                _fail(
+                    "invalid_roofline",
+                    path,
+                    f"invalid bottleneck {entry['bottleneck']!r} for {shape_id}",
+                )
 
 
 def _validate_appearance(
@@ -972,12 +1341,18 @@ def _validate_appearance(
 
     cases_path = appearance / "shape_cases.json"
     cases = _load_json_object(cases_path)
+    _reject_private_values(cases, cases_path)
     if not cases:
         _fail("invalid_shape_case", cases_path, "shape_cases.json must not be empty")
     fingerprints: set[str] = set()
     for shape_id, case in cases.items():
-        if not isinstance(shape_id, str) or not shape_id or not isinstance(case, Mapping):
-            _fail("invalid_shape_case", cases_path, "invalid Shape ID or case")
+        if (
+            not isinstance(shape_id, str)
+            or shape_id in {".", ".."}
+            or not SHAPE_ID_RE.fullmatch(shape_id)
+            or not isinstance(case, Mapping)
+        ):
+            _fail("invalid_shape_case", cases_path, f"invalid Shape ID or case: {shape_id!r}")
         fingerprint = canonical_sha256(case)
         if fingerprint in fingerprints:
             _fail("duplicate_shape_case", cases_path, "duplicate canonical Shape cases")
@@ -987,15 +1362,13 @@ def _validate_appearance(
         if not isinstance(inputs, Mapping) or (init is not None and not isinstance(init, Mapping)):
             _fail("invalid_shape_case", cases_path, f"invalid Shape {shape_id}")
         supplied = set(inputs)
-        if (
-            not contract["required_inputs"] <= supplied
-            or not supplied <= contract["input_parameters"]
+        if not contract["required_inputs"] <= supplied or (
+            not contract["input_has_varkw"] and not supplied <= contract["input_parameters"]
         ):
             _fail("invalid_shape_case", cases_path, f"Shape {shape_id} does not bind input.py")
         supplied_init = set(init or {})
-        if (
-            not contract["required_init"] <= supplied_init
-            or not supplied_init <= contract["init_parameters"]
+        if not contract["required_init"] <= supplied_init or (
+            not contract["init_has_varkw"] and not supplied_init <= contract["init_parameters"]
         ):
             _fail(
                 "invalid_shape_case", cases_path, f"Shape {shape_id} does not bind Model.__init__"
@@ -1010,6 +1383,7 @@ def _validate_appearance(
 
     shape_range_path = appearance / "shape_range.json"
     shape_range = _load_json_object(shape_range_path)
+    _reject_private_values(shape_range, shape_range_path)
     for shape_id, case in cases.items():
         _validate_shape_range(shape_id, case, shape_range, shape_range_path)
 
@@ -1020,10 +1394,23 @@ def _validate_appearance(
 
     metadata_path = appearance / "metadata.json"
     metadata = _load_json_object(metadata_path)
-    _reject_private_values(metadata, metadata_path)
+    _reject_private_values(metadata, metadata_path, allow_input_artifact_url=True)
     _validate_metadata(metadata_path, metadata, cases, contract)
 
     return len(cases)
+
+
+def _require_subdir_entries(
+    directory: Path,
+    *,
+    allowed_files: set[str],
+    code: str,
+) -> list[Path]:
+    entries = _safe_entries(directory)
+    unexpected = [e.name for e in entries if not e.is_dir() and e.name not in allowed_files]
+    if unexpected:
+        _fail(code, directory, f"unexpected non-directory entries: {sorted(unexpected)}")
+    return [e for e in entries if e.is_dir()]
 
 
 def validate_dataset(
@@ -1052,8 +1439,12 @@ def validate_dataset(
 
     operators_root = dataset_root / "operators"
     collections_root = dataset_root / "collections"
-    operator_dirs = [entry for entry in _safe_entries(operators_root) if entry.is_dir()]
-    collection_dirs = [entry for entry in _safe_entries(collections_root) if entry.is_dir()]
+    operator_dirs = _require_subdir_entries(
+        operators_root, allowed_files={".gitkeep"}, code="invalid_dataset"
+    )
+    collection_dirs = _require_subdir_entries(
+        collections_root, allowed_files={".gitkeep"}, code="invalid_dataset"
+    )
 
     if not operator_dirs and not collection_dirs:
         if allow_empty:
@@ -1119,9 +1510,9 @@ def validate_dataset(
         _reject_private_values(manifest, manifest_path)
         _validate_collection(manifest_path, manifest, known_hardware_ids=known_hardware_ids)
 
-        appearances = [
-            entry for entry in _safe_entries(collection_dir / "operators") if entry.is_dir()
-        ]
+        appearances = _require_subdir_entries(
+            collection_dir / "operators", allowed_files=set(), code="invalid_collection"
+        )
         if not appearances:
             _fail("invalid_collection", collection_dir, "Collection has no Operator appearances")
         for appearance in appearances:

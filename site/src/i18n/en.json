@@ -45,16 +45,15 @@
   "operators.chart.subtitle": "Weight reflects each operator's GPU time share within its production collection",
 
   "data.page.title": "Benchmark Data",
-  "data.page.subtitle": "",
 
   "quickstart.title": "Quick Start",
   "quickstart.intro": "Get up and running with Atrex-Bench V2 using the built-in validation, generation, and evaluation CLIs.",
-  "quickstart.docker.title": "Run with Docker",
-  "quickstart.docker.desc": "The runtime image bundles PyTorch, GPU backends, and evaluation tools.",
+  "quickstart.validate.title": "Validate Dataset",
+  "quickstart.validate.desc": "Verify V2 Operator + Collection schema conformance, invariants, and anti-leak checks.",
   "quickstart.eval.title": "Run Evaluation",
   "quickstart.eval.desc": "Evaluate a candidate kernel against a V2 (collection, operator) target or a legacy V1 reference directory.",
   "quickstart.gen.title": "Generate Kernel",
-  "quickstart.gen.desc": "Use an LLM CLI to generate a candidate kernel from an isolated V2 generation workspace (shape_cases.json withheld).",
+  "quickstart.gen.desc": "Strip hidden files on a dedicated clone with cleanup_for_generation.py before running an LLM CLI against reference.py, input.py, and shape_range.json.",
 
   "dataformat.title": "Data Format (V2 Schema)",
   "dataformat.intro": "Atrex-Bench V2 separates shared operator definitions from collection-scoped workloads and strictly hides evaluation shapes from generation agents.",

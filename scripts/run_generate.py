@@ -1,36 +1,32 @@
 """Generate GPU kernel implementations by calling an LLM CLI.
 
 Usage:
-    # Single operator with Claude (default output: outputs/<operator>/<timestamp>/)
-    python scripts/run_generate.py --operator fused_moe --backend triton
-
-    # Single operator with extra whitelist-staged helpers
+    # V2 collection + operator with Claude
     python scripts/run_generate.py \\
-        --operator fused_moe \\
+        --collection <collection_id> \\
+        --operator <operator_id> \\
+        --backend triton
+
+    # Single V2 target with extra whitelist-staged helpers
+    python scripts/run_generate.py \\
+        --collection <collection_id> \\
+        --operator <operator_id> \\
         --backend triton \\
         --stage-path scripts/check_compile.py \\
-        --stage-path tests/fixtures \\
         --cli codex
 
-    # Single operator with Codex, written to a custom directory
-    python scripts/run_generate.py \\
-        --operator fused_moe \\
-        --backend triton \\
-        --cli codex \\
-        --output-dir outputs/fused_moe
-
-    # All operators under data/, written under a custom root
+    # All operators in a collection or across data/, written under a custom root
     python scripts/run_generate.py \\
         --all \\
         --backend triton \\
         --cli codex \\
         --output-dir outputs/batch
 
-    # Explicit reference path
+    # Explicit V2 appearance dir or legacy V1 reference.py path
     python scripts/run_generate.py \\
         --template prompt/triton/generate_kernel.md \\
-        --reference data/fused_moe/reference.py \\
-        --output-dir outputs/fused_moe \\
+        --reference data/collections/<collection_id>/operators/<operator_id> \\
+        --output-dir outputs/custom \\
         --cli codex
 """
 
@@ -261,6 +257,10 @@ def _collect_items(
                 data_dir=data_dir,
                 require_files=False,
             )
+            if not bundle.reference_dir.is_dir():
+                raise FileNotFoundError(
+                    f"Collection operator appearance not found: {bundle.reference_dir}"
+                )
             if not bundle.reference_path.is_file():
                 print(
                     f"[SKIP] {bundle.display_id}: shared reference.py not found "
@@ -305,17 +305,32 @@ def _collect_items(
         return items
 
     if args.operator:
-        operators = [args.operator]
+        cleaned_op = args.operator.strip()
+        if (
+            not cleaned_op
+            or "\x00" in cleaned_op
+            or cleaned_op in {".", ".."}
+            or "/" in cleaned_op
+            or "\\" in cleaned_op
+        ):
+            raise ValueError(f"operator must be a single path segment: {args.operator!r}")
+        operators = [cleaned_op]
     else:
         operators = sorted(
             d.name
             for d in data_dir.iterdir()
-            if d.is_dir() and (d / "reference.py").exists()
+            if not d.is_symlink() and d.is_dir() and (d / "reference.py").exists()
         )
 
+    data_root_resolved = data_dir.resolve()
     items = []
     for name in operators:
-        ref = data_dir / name / "reference.py"
+        op_dir = data_dir / name
+        if op_dir.is_symlink() or (
+            op_dir.exists() and not op_dir.resolve().is_relative_to(data_root_resolved)
+        ):
+            raise ValueError(f"operator path escapes data_dir: {name!r}")
+        ref = op_dir / "reference.py"
         if not ref.exists():
             print(f"[SKIP] {name}: reference.py not found")
             continue
@@ -486,7 +501,8 @@ def main() -> None:
         if args.dry_run:
             from atrex_bench.generate import render_prompt
 
-            prompt = render_prompt(template, dry_run_ref)
+            staged_ref = Path("input") / dry_run_ref.name
+            prompt = render_prompt(template, staged_ref)
             print(prompt)
             continue
 
@@ -510,11 +526,14 @@ def main() -> None:
                 f"[{i}/{len(items)}] {name} -> {out} "
                 f"(model: {actual_model}, trace: {get_generation_trace_path(out)})"
             )
-        except FileNotFoundError:
-            print(
-                f"Error: '{args.cli}' CLI not found on PATH. Install it first.",
-                file=sys.stderr,
-            )
+        except FileNotFoundError as exc:
+            if exc.filename == args.cli:
+                print(
+                    f"Error: '{args.cli}' CLI not found on PATH. Install it first.",
+                    file=sys.stderr,
+                )
+            else:
+                print(f"Error: {exc}", file=sys.stderr)
             sys.exit(1)
         except subprocess.CalledProcessError as exc:
             msg = (exc.stderr or exc.stdout or "unknown error").strip()

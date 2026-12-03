@@ -469,7 +469,9 @@ def _chunk_gated_delta_rule_state_q(shape: dict[str, Any]) -> tuple[int, int]:
         raise ValueError("chunk_gated_delta_rule_state shape input_kwargs must be a mapping.")
     init_kwargs = shape.get("init_kwargs")
     if init_kwargs is not None and not isinstance(init_kwargs, dict):
-        raise ValueError("chunk_gated_delta_rule_state shape init_kwargs must be null or a mapping.")
+        raise ValueError(
+            "chunk_gated_delta_rule_state shape init_kwargs must be null or a mapping."
+        )
     init_kwargs = init_kwargs or {}
 
     def _positive_int(name: str, default: int | None = None) -> int:
@@ -654,6 +656,8 @@ def _refresh_wq_from_reference(
                 #   3. integer dtypes -> empty W bucket (compute leg skipped, SOL = Q/B_peak)
                 total_flops = int(w_res.value or 0)
                 shape_dtype = _load_metadata_dtype(op_dir, shape_id=sid) or metadata_dtype_default
+                if shape_dtype is not None and "+" in shape_dtype:
+                    shape_dtype = None
                 if shape_dtype is not None:
                     if shape_dtype in _INTEGER_DTYPES:
                         semantic_w_flops = {}
@@ -821,7 +825,7 @@ def _format_text_per_op(
 
 
 def _run_per_operator(args: argparse.Namespace) -> int:
-    if getattr(args, "collection", None):
+    if getattr(args, "collection", None) is not None:
         bundle = resolve_reference_bundle(
             collection=args.collection,
             operator=args.operator,
@@ -831,9 +835,13 @@ def _run_per_operator(args: argparse.Namespace) -> int:
         op_dir = bundle.reference_dir
     else:
         op_dir = Path(args.operator)
+    if op_dir.is_symlink():
+        raise ValueError(f"Refusing symlinked operator directory: {op_dir}")
     if not op_dir.is_dir():
         raise FileNotFoundError(f"Operator directory not found: {op_dir}")
     roofline_path = op_dir / "roofline.json"
+    if roofline_path.is_symlink():
+        raise ValueError(f"Refusing symlinked roofline file: {roofline_path}")
     raw = _load_roofline_json(roofline_path)
 
     hw_path = Path(args.hardware)

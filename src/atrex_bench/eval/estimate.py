@@ -140,7 +140,9 @@ def _load_estimate_module(
     resolved_device = get_device(device)
     resolved_bundle = resolve_runtime_bundle(module_path, bundle=bundle)
     actual_module_path = (
-        resolved_bundle.reference_path if resolved_bundle is not None else module_path
+        module_path
+        if module_path.is_file()
+        else (resolved_bundle.reference_path if resolved_bundle is not None else module_path)
     )
     shapes_path = (
         resolved_bundle.shapes_path
@@ -329,7 +331,9 @@ def _estimate_q_profiled_impl_op_trace(
     """Estimate implementation-side bytes from the executed visible ATen op stream."""
     resolved_bundle = resolve_runtime_bundle(module_path, bundle=bundle)
     actual_module_path = (
-        resolved_bundle.reference_path if resolved_bundle is not None else module_path
+        module_path
+        if module_path.is_file()
+        else (resolved_bundle.reference_path if resolved_bundle is not None else module_path)
     )
     target_dsl = infer_target_dsl(actual_module_path)
     if target_dsl in {"triton", "gluon"}:

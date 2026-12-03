@@ -39,9 +39,9 @@ cd site && npm ci && npm run build
 If deploying under a sub-path, set `base` in `astro.config.mjs` (e.g. `base: '/atrex-bench'`);
 for a domain root use `base: '/'`.
 
-> This repository does not ship a CI workflow for deployment. To publish
-> automatically, add your own GitHub Actions / GitLab CI pipeline that runs
-> `extract-data.py` + `npm run build` and uploads `site/dist/`.
+> Automated GitHub Pages deployment is configured in
+> `.github/workflows/deploy-pages.yml`, which runs `site/scripts/extract-data.py`,
+> builds `site/dist/`, and publishes to GitHub Pages.
 
 ## Project Structure
 
@@ -56,15 +56,19 @@ site/
 │   └── favicon.svg
 └── src/
     ├── layouts/Layout.astro   # Shared layout (nav, footer, i18n script)
-    ├── components/            # Page sections (Hero, Overview, etc.)
+    ├── components/            # Page sections (Hero, Overview, CollectionCatalog, etc.)
     ├── i18n/en.json           # UI text (client-side i18n scaffold)
     ├── pages/
     │   ├── index.astro        # Home (hero + overview)
-    │   ├── data.astro         # Data (operators + chart + roofline)
+    │   ├── data.astro         # Data (collections, operators, shapes, roofline)
+    │   ├── collection/
+    │   │   └── [id].astro     # Collection detail page (generated per collection)
+    │   ├── operator/
+    │   │   └── [id].astro     # Shared operator detail page (generated per operator)
     │   └── doc/
     │       ├── overview.astro  # Evaluation pipeline overview
     │       ├── quickstart.astro
-    │       └── format.astro    # Data format spec
+    │       └── format.astro    # V2 data format spec
     └── styles/global.css      # Tailwind layers + design tokens
 ```
 

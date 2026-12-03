@@ -170,4 +170,59 @@ def test_stripped_v2_checkout_still_imports_and_discovers_appearances(tmp_path: 
         text=True,
         check=True,
     )
-    assert "rms_norm_bf16/reference.py" in gen_proc.stdout
+    assert "input/reference.py" in gen_proc.stdout
+    assert str(stripped) not in gen_proc.stdout
+
+
+def test_main_removes_git_worktree_file_and_unlinks_nonkept_symlinks(
+    tmp_path: Path, monkeypatch
+) -> None:
+    repo = tmp_path / "repo"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_secret = outside / "secret.txt"
+    outside_secret.write_text("top-secret", encoding="utf-8")
+    outside_dir = outside / "secret_dir"
+    outside_dir.mkdir()
+    outside_dir_file = outside_dir / "keep.txt"
+    outside_dir_file.write_text("do-not-delete", encoding="utf-8")
+
+    _make_fake_repo(repo)
+    # Replace .git directory with a git worktree-style .git regular file.
+    import shutil
+
+    shutil.rmtree(repo / ".git")
+    (repo / ".git").write_text("gitdir: /outside/repo/.git/worktrees/w1\n", encoding="utf-8")
+
+    # Add non-kept file and directory symlinks pointing outside the repo.
+    (repo / "data/collections/demo_prefill/operators/rms_norm_bf16/leak.json").symlink_to(
+        outside_secret
+    )
+    (repo / "leak_dir").symlink_to(outside_dir)
+
+    monkeypatch.setattr(clean, "REPO_ROOT", repo)
+    clean.main()
+
+    assert not (repo / ".git").exists()
+    assert not (repo / "leak_dir").is_symlink() and not (repo / "leak_dir").exists()
+    assert not (
+        repo / "data/collections/demo_prefill/operators/rms_norm_bf16/leak.json"
+    ).is_symlink()
+    # Symlink targets outside the repo must remain untouched.
+    assert outside_secret.read_text(encoding="utf-8") == "top-secret"
+    assert outside_dir_file.read_text(encoding="utf-8") == "do-not-delete"
+
+
+def test_main_refuses_symlinked_kept_visible_path(tmp_path: Path, monkeypatch) -> None:
+    repo = tmp_path / "repo"
+    outside = tmp_path / "outside_ref.py"
+    outside.write_text("# escaped\n", encoding="utf-8")
+
+    _make_fake_repo(repo)
+    kept_ref = repo / "data/operators/rms_norm_bf16/reference.py"
+    kept_ref.unlink()
+    kept_ref.symlink_to(outside)
+
+    monkeypatch.setattr(clean, "REPO_ROOT", repo)
+    with pytest.raises(RuntimeError, match="symlink"):
+        clean.main()

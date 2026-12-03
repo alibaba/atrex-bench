@@ -57,7 +57,9 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
             <option value="">All dtypes</option>
             {dtypes.map((d: string) => <option value={d}>{d}</option>)}
           </select>
-          <span id="filter-count" class="text-sm text-gray-500 ml-auto">{operators.length} shared operators</span>
+          <span id="filter-count" class="text-sm text-gray-500 ml-auto">
+            {operators.length} shared operator{operators.length === 1 ? '' : 's'}
+          </span>
         </div>
 
         <div class="card overflow-hidden p-0">
@@ -166,7 +168,7 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
         el.style.display = show ? '' : 'none';
         if (show) visible++;
       });
-      countEl.textContent = `${visible} shared operators`;
+      countEl.textContent = `${visible} shared operator${visible === 1 ? '' : 's'}`;
     };
 
     [filterCollection, filterFamily, filterDtype].forEach((el) =>

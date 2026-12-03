@@ -37,11 +37,28 @@ const median = (arr: number[]) => {
   return sorted[Math.floor(sorted.length / 2)];
 };
 
+const compareShapeIds = (a: string, b: string) => {
+  const aN = /^\d+$/.test(a);
+  const bN = /^\d+$/.test(b);
+  if (aN && bN) return Number(a) - Number(b);
+  if (aN) return -1;
+  if (bN) return 1;
+  return a.localeCompare(b);
+};
+
+const dtypeBadge = (dtype: string) => {
+  if (dtype === 'bf16') return 'badge-bf16';
+  if (dtype === 'fp16') return 'badge-fp16';
+  if (dtype?.startsWith('fp8')) return 'badge-fp8';
+  if (dtype === 'fp32') return 'badge-fp32';
+  return 'badge-int32';
+};
+
 const rows: AppRow[] = [];
 for (const app of appearances as any[]) {
   const rs = app.roofline_shapes || {};
   const ps = app.production_shapes || {};
-  const shapeIds = Object.keys(rs).sort((a, b) => parseInt(a) - parseInt(b));
+  const shapeIds = Object.keys(rs).sort(compareShapeIds);
   if (shapeIds.length === 0) continue;
 
   const shapes: ShapeEntry[] = [];
@@ -206,7 +223,11 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
                           data-s-hw={JSON.stringify(Object.fromEntries(hwList.map((hw) => [hw, row.medianS[hw]])))}>
                         <td class="py-2 px-3 text-gray-500 sv-chevron">&#x25B6;</td>
                         <td class="py-2 px-3">
-                          <a href={`${base}/collection/${row.collectionId}`} class="text-gray-400 hover:text-brand-300 font-mono">{row.collectionId}</a>
+                          {row.collectionId ? (
+                            <a href={`${base}/collection/${row.collectionId}`} class="text-gray-400 hover:text-brand-300 font-mono">{row.collectionId}</a>
+                          ) : (
+                            <span class="text-gray-500 font-mono">—</span>
+                          )}
                         </td>
                         <td class="py-2 px-3">
                           <a href={`${base}/operator/${row.operatorId}`} class="hover:underline">
@@ -214,7 +235,7 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
                           </a>
                         </td>
                         <td class="py-2 px-3 hidden sm:table-cell">
-                          <span class="badge badge-bf16">{row.dtype}</span>
+                          <span class={`badge ${dtypeBadge(row.dtype)}`}>{row.dtype}</span>
                         </td>
                         <td class="py-2 px-3 text-gray-400 hidden md:table-cell">{row.stage || '—'}</td>
                         <td class="py-2 px-3 text-right text-gray-300 font-mono">{row.shapeCount}</td>
@@ -287,10 +308,46 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 </div>
 
 <script>
+  function safeJsonParse<T>(raw: string | undefined | null, fallback: T): T {
+    if (!raw) return fallback;
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return fallback;
+    }
+  }
+
   const tbody = document.getElementById('shape-view-tbody');
   const hwSelect = document.getElementById('sv-hw-select') as HTMLSelectElement | null;
   const colSelect = document.getElementById('sv-collection-select') as HTMLSelectElement | null;
-  const hwSpecsClient = JSON.parse(document.querySelector('[data-hw-specs]')?.getAttribute('data-hw-specs') || '{}');
+  const hwSpecsClient = safeJsonParse<Record<string, Record<string, any>>>(
+    document.querySelector('[data-hw-specs]')?.getAttribute('data-hw-specs'),
+    {},
+  );
+
+  const sBadgeCls = (s: number | null) =>
+    s == null ? 'bg-gray-800/50 text-gray-500 border-gray-700'
+    : s > 1.0 ? 'bg-red-900/40 text-red-300 border-red-800'
+    : s >= 0.6 ? 'bg-emerald-900/40 text-emerald-300 border-emerald-800'
+    : s >= 0.3 ? 'bg-amber-900/40 text-amber-300 border-amber-800'
+    : 'bg-gray-800 text-gray-300 border-gray-700';
+
+  const sTextCls = (s: number | null) =>
+    s == null ? 'text-gray-600'
+    : s > 1.0 ? 'text-red-400'
+    : s >= 0.6 ? 'text-emerald-400'
+    : s >= 0.3 ? 'text-amber-400'
+    : 'text-gray-400';
+
+  const barCls = (s: number | null) =>
+    s == null ? 'bg-gray-700'
+    : s > 1.0 ? 'bg-red-500'
+    : s >= 0.6 ? 'bg-emerald-500'
+    : s >= 0.3 ? 'bg-amber-500'
+    : 'bg-gray-500';
+
+  const barW = (s: number | null) =>
+    s == null ? 0 : Math.min(Math.max(s * 100, 0), 100);
 
   if (tbody) {
     tbody.querySelectorAll('.sv-operator-row').forEach((row) => {
@@ -316,6 +373,7 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
           const key = el.dataset.key!;
           const chevron = el.querySelector('.sv-chevron');
           if (chevron) chevron.textContent = '▶';
+          el.classList.remove('bg-gray-800/40');
           tbody.querySelectorAll(`.sv-shape-row[data-parent="${CSS.escape(key)}"]`).forEach((s) => {
             s.classList.add('hidden');
           });
@@ -340,8 +398,8 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
       if (!hw) return;
       tbody.querySelectorAll('[data-sol-raw-hw]').forEach((row) => {
         const el = row as HTMLElement;
-        const solRawMap = JSON.parse(el.dataset.solRawHw || '{}');
-        const sMap = JSON.parse(el.dataset.sHw || '{}');
+        const solRawMap = safeJsonParse<Record<string, number | null>>(el.dataset.solRawHw, {});
+        const sMap = safeJsonParse<Record<string, number | null>>(el.dataset.sHw, {});
         const solRaw: number | null = solRawMap[hw] ?? null;
         const sVal: number | null = sMap[hw] ?? null;
         const isOp = el.classList.contains('sv-operator-row');
@@ -350,13 +408,27 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
         const solCell = el.querySelector('.sv-sol-cell');
         if (solCell) solCell.textContent = fmtAs(solRaw, ms, hw);
 
-        const prodMap = JSON.parse((isOp ? el.dataset.prodHw : el.dataset.prodRawHw) || '{}');
+        const prodMap = safeJsonParse<Record<string, number | null>>(
+          isOp ? el.dataset.prodHw : el.dataset.prodRawHw,
+          {},
+        );
         const prodRaw: number | null = prodMap[hw] ?? null;
         const prodCell = el.querySelector('.sv-prod-cell');
         if (prodCell) prodCell.textContent = fmtAs(prodRaw, ms);
 
         const sCell = el.querySelector(isOp ? '.sv-s-badge-cell span' : '.sv-s-text-cell span');
-        if (sCell) sCell.textContent = fmtS(sVal);
+        if (sCell) {
+          sCell.textContent = fmtS(sVal);
+          sCell.className = isOp
+            ? `badge text-xs ${sBadgeCls(sVal)}`
+            : `font-mono text-xs ${sTextCls(sVal)}`;
+        }
+
+        const barInner = el.querySelector('.sv-bar-cell > div > div') as HTMLElement | null;
+        if (barInner) {
+          barInner.className = `h-full rounded-full ${barCls(sVal)}`;
+          barInner.style.width = `${barW(sVal)}%`;
+        }
       });
     });
   }

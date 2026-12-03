@@ -105,7 +105,14 @@ const rowsWithRoofline = (appearances as any[]).filter(
               </thead>
               <tbody>
                 {rowsWithRoofline.map((app: any) => {
-                  const shapeIds = Object.keys(app.roofline_shapes).sort((a, b) => parseInt(a) - parseInt(b));
+                  const shapeIds = Object.keys(app.roofline_shapes).sort((a, b) => {
+                    const aN = /^\d+$/.test(a);
+                    const bN = /^\d+$/.test(b);
+                    if (aN && bN) return Number(a) - Number(b);
+                    if (aN) return -1;
+                    if (bN) return 1;
+                    return a.localeCompare(b);
+                  });
                   const midSid = shapeIds[Math.floor(shapeIds.length / 2)];
                   const rs = app.roofline_shapes[midSid];
                   const regime = app.roofline?.regime || '';
@@ -113,7 +120,10 @@ const rowsWithRoofline = (appearances as any[]).filter(
                     ? 'text-red-300' : regime === 'memory-bound'
                     ? 'text-blue-300' : 'text-gray-500';
                   const prodByHw = Object.fromEntries(
-                    activeProdHardware.map((hw) => [hw, app.production_shapes?.[hw]?.[midSid] ?? null])
+                    activeProdHardware.map((hw) => [
+                      hw,
+                      app.production_perf?.[hw]?.median_us ?? app.production_shapes?.[hw]?.[midSid] ?? null,
+                    ])
                   );
                   const prodTime = prodByHw[defaultProdHw];
 
@@ -126,9 +136,13 @@ const rowsWithRoofline = (appearances as any[]).filter(
                         data-rf-prod={prodTime ?? ''}
                         data-rf-sols={JSON.stringify(hwList.map((hw: string) => rs.SOL_time_ms?.[hw] ?? null))}>
                       <td class="py-2 px-3">
-                        <a href={`${base}/collection/${app.collection_id}`} class="text-gray-400 hover:text-brand-300 font-mono">
-                          {app.collection_id}
-                        </a>
+                        {app.collection_id ? (
+                          <a href={`${base}/collection/${app.collection_id}`} class="text-gray-400 hover:text-brand-300 font-mono">
+                            {app.collection_id}
+                          </a>
+                        ) : (
+                          <span class="text-gray-500 font-mono">{app.collection_name || '—'}</span>
+                        )}
                       </td>
                       <td class="py-2 px-3">
                         <a href={`${base}/operator/${app.operator_id}`} class="hover:underline">
@@ -183,6 +197,15 @@ const rowsWithRoofline = (appearances as any[]).filter(
 </div>
 
 <script>
+  function safeJsonParse<T>(raw: string | undefined, fallback: T): T {
+    if (!raw) return fallback;
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return fallback;
+    }
+  }
+
   const rfTable = document.getElementById('roofline-table');
   if (rfTable) {
     const rfTbody = rfTable.querySelector('tbody')!;
@@ -210,9 +233,9 @@ const rowsWithRoofline = (appearances as any[]).filter(
           } else if (key === 'tprod') {
             va = parseFloat(a.dataset.rfProd || '-1'); vb = parseFloat(b.dataset.rfProd || '-1');
           } else if (key.startsWith('sol-')) {
-            const idx = parseInt(key.split('-')[1]);
-            const solsA = JSON.parse(a.dataset.rfSols || '[]');
-            const solsB = JSON.parse(b.dataset.rfSols || '[]');
+            const idx = Number.parseInt(key.split('-')[1], 10);
+            const solsA = safeJsonParse<(number | null)[]>(a.dataset.rfSols, []);
+            const solsB = safeJsonParse<(number | null)[]>(b.dataset.rfSols, []);
             va = solsA[idx] ?? -1;
             vb = solsB[idx] ?? -1;
           }
@@ -226,17 +249,26 @@ const rowsWithRoofline = (appearances as any[]).filter(
   }
 
   const prodHwSelect = document.getElementById('prod-hw-select') as HTMLSelectElement | null;
-  function fmtProd(us: number | null): string {
-    if (us == null) return '<span class="text-gray-600">—</span>';
-    const t = us >= 1000 ? (us / 1000).toFixed(1) + ' ms' : us.toFixed(0) + ' us';
-    return `<span class="text-brand-300">${t}</span>`;
+  function renderProdCell(cell: Element, us: unknown): void {
+    const span = document.createElement('span');
+    if (typeof us === 'number' && Number.isFinite(us)) {
+      span.className = 'text-brand-300';
+      span.textContent = us >= 1000 ? (us / 1000).toFixed(1) + ' ms' : us.toFixed(0) + ' us';
+    } else {
+      span.className = 'text-gray-600';
+      span.textContent = '—';
+    }
+    cell.replaceChildren(span);
   }
   prodHwSelect?.addEventListener('change', () => {
     const hw = prodHwSelect.value;
     if (!hw) return;
     document.querySelectorAll('.prod-time-cell').forEach(cell => {
-      const map = JSON.parse((cell as HTMLElement).dataset.prodHw || '{}');
-      cell.innerHTML = fmtProd(map[hw] ?? null);
+      const map = safeJsonParse<Record<string, number | null>>((cell as HTMLElement).dataset.prodHw, {});
+      const val = map[hw] ?? null;
+      renderProdCell(cell, val);
+      const tr = cell.closest('tr') as HTMLElement | null;
+      if (tr) tr.dataset.rfProd = typeof val === 'number' && Number.isFinite(val) ? String(val) : '';
     });
   });
 </script>

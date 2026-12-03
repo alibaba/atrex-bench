@@ -185,11 +185,12 @@ sed -i "s/for the target GPU/for the ${TARGET_GPU} GPU/" \
 
 CLAUDE_CONFIG_DIR="$AKA_HOME/.claude" \
 python scripts/run_generate.py \
-  --operator attention_forward \
+  --collection <collection_id> \
+  --operator <operator_id> \
   --backend flydsl \
   --template prompt/flydsl/generate_kernel_with_optimizer.md \
   --cli claude \
-  --output-dir outputs/attention_forward_flydsl_agent \
+  --output-dir outputs/<collection_id>/<operator_id>_flydsl_agent \
   --mirror-trace \
   --skill
 ```
@@ -283,7 +284,8 @@ explicit `--shape-ids` subset and merge the report automatically:
 
 ```bash
 python scripts/run_eval.py --distribution ray_data --ray-max-workers 4 \
-  --ray-shapes-per-shard 1 --input candidate.py --reference-dir data/attention_forward \
+  --ray-shapes-per-shard 1 --input candidate.py \
+  --collection <collection_id> --operator <operator_id> \
   --output results/distributed
 ```
 
@@ -356,7 +358,9 @@ for the complete V2 schema specification, validation commands, and maintenance w
 Validate a V2 dataset and its roofline cache:
 
 ```bash
-python scripts/validate_dataset.py --data-dir data
+# For a populated V2 dataset (pass --allow-empty on the empty skeleton before collections are published)
+python scripts/validate_dataset.py --data-dir data --allow-empty
+python scripts/validate_dataset.py --data-dir tests/fixtures/v2_dataset
 python scripts/static_roofline_check.py --data-root data
 ```
 

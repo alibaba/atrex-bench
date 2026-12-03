@@ -84,7 +84,12 @@ def main() -> None:
         rel = path.relative_to(REPO_ROOT)
         if parts_has_git(rel):
             continue  # .git is removed wholesale below
-        if path.is_dir():
+        if path.is_symlink():
+            if is_kept(rel):
+                raise RuntimeError(f"Refusing to keep symlinked visible file: {rel}")
+            path.unlink()
+            deleted += 1
+        elif path.is_dir():
             if not any(path.iterdir()):
                 path.rmdir()
         elif is_kept(rel):
@@ -93,8 +98,15 @@ def main() -> None:
             path.unlink()
             deleted += 1
 
-    # Drop git history so deleted files can't be recovered with `git checkout`.
-    shutil.rmtree(REPO_ROOT / ".git", ignore_errors=True)
+    # Drop git history (directory, worktree file, or symlink) so deleted files
+    # cannot be recovered with `git checkout` / `git show`.
+    git_entry = REPO_ROOT / ".git"
+    if git_entry.is_symlink() or git_entry.is_file():
+        git_entry.unlink()
+    elif git_entry.is_dir():
+        shutil.rmtree(git_entry)
+    if git_entry.exists() or git_entry.is_symlink():
+        raise RuntimeError(f"Failed to remove .git entry: {git_entry}")
     print(f"cleanup: kept {kept} agent-visible files, deleted {deleted} files + .git/")
 
 

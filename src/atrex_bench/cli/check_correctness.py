@@ -78,12 +78,15 @@ def main() -> int:
     if args.collection is not None or args.operator is not None:
         if args.reference is not None:
             parser.error("--reference cannot be combined with --collection/--operator")
-        bundle = resolve_reference_bundle(
-            collection=args.collection,
-            operator=args.operator,
-            data_dir=args.data_dir,
-            require_files=True,
-        )
+        try:
+            bundle = resolve_reference_bundle(
+                collection=args.collection,
+                operator=args.operator,
+                data_dir=args.data_dir,
+                require_files=True,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            parser.error(str(exc))
         reference_target = bundle.reference_dir
     elif args.reference is not None:
         reference_target = args.reference

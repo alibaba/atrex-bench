@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +16,13 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 _raw_data_dir = Path(os.getenv("DATA_DIR", "data"))
 DATA_DIR = _raw_data_dir if _raw_data_dir.is_absolute() else (REPO_ROOT / _raw_data_dir)
 HARDWARE_DIR = REPO_ROOT / "configs" / "hardware"
-OUTPUT_PATH = Path(__file__).resolve().parent.parent / "src" / "data" / "operators.json"
+_raw_output_path = os.getenv("OUTPUT_PATH")
+OUTPUT_PATH = (
+    Path(_raw_output_path)
+    if _raw_output_path
+    else (Path(__file__).resolve().parent.parent / "src" / "data" / "operators.json")
+)
+_SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 AI_THRESHOLD = 10.0
 
@@ -34,6 +41,25 @@ _DTYPE_PEAK_KEY = {
 }
 
 
+def _safe_read_text(path: Path, root: Path) -> str:
+    if path.is_symlink():
+        raise ValueError(f"Refusing to read symlinked dataset file: {path}")
+    if not path.resolve().is_relative_to(root.resolve()):
+        raise ValueError(f"Dataset file escapes {root}: {path}")
+    return path.read_text(encoding="utf-8")
+
+
+def _safe_id(name: str, field: str) -> str:
+    cleaned = name.strip()
+    if not cleaned or cleaned in {".", ".."} or not _SAFE_SEGMENT_RE.fullmatch(cleaned):
+        raise ValueError(f"Invalid {field} identifier: {name!r}")
+    return cleaned
+
+
+def _round_us(val: float) -> float:
+    return round(val, 4) if val < 1.0 else round(val, 2)
+
+
 def parse_hardware_yaml(path: Path) -> dict[str, Any]:
     text = path.read_text(encoding="utf-8")
     result: dict[str, Any] = {
@@ -48,19 +74,20 @@ def parse_hardware_yaml(path: Path) -> dict[str, Any]:
         stripped = line.strip()
         if stripped.startswith("#") or not stripped:
             continue
-        if "name:" in line and "hardware" not in line.lower().split("name")[0]:
-            result["name"] = stripped.split("name:", 1)[1].strip().strip('"').strip("'")
-        if stripped.startswith("launch_overhead_s") and ":" in stripped:
+        indent = len(line) - len(line.lstrip(" "))
+        if indent == 0:
+            key = stripped.split(":", 1)[0].strip() if ":" in stripped else ""
+            section = key
+            continue
+        if section == "hardware" and stripped.startswith("name:") and ":" in stripped:
+            result["name"] = stripped.split(":", 1)[1].strip().strip('"').strip("'")
+        elif section == "hardware" and stripped.startswith("launch_overhead_s") and ":" in stripped:
             val = stripped.split(":", 1)[1].strip().split("#")[0].strip()
             if val and val != "null":
                 try:
                     result["launch_overhead_us"] = float(val) * 1e6
                 except ValueError:
                     pass
-        if stripped.startswith("p_peak"):
-            section = "p_peak"
-        elif stripped.startswith("b_peak"):
-            section = "b_peak"
         elif section == "p_peak" and ":" in stripped:
             key = stripped.split(":", 1)[0].strip()
             val = stripped.split(":", 1)[1].strip().split("#")[0].strip()
@@ -68,7 +95,7 @@ def parse_hardware_yaml(path: Path) -> dict[str, Any]:
                 result["p_peak"][key] = int(float(val))
             except ValueError:
                 pass
-        elif section == "b_peak" and "hbm" in stripped:
+        elif section == "b_peak" and stripped.startswith("hbm:") and ":" in stripped:
             val = stripped.split(":", 1)[1].strip().split("#")[0].strip()
             try:
                 result["b_peak_hbm"] = int(float(val))
@@ -90,7 +117,7 @@ def _match_hw_name(alias: str, hardware_names: list[str]) -> str | None:
     for name in hardware_names:
         name_norm = _norm_token(name)
         last_tok = _norm_token(name.split()[-1]) if name.split() else name_norm
-        if alias_norm in {name_norm, last_tok} or alias_norm in name_norm:
+        if alias_norm in {name_norm, last_tok}:
             return name
     return None
 
@@ -107,7 +134,7 @@ def _compute_sol_us(
     t_comp_s = 0.0
     p_peak = hw_cfg.get("p_peak") or {}
     for dtype, flops in w_dict.items():
-        if not isinstance(flops, (int, float)) or flops <= 0:
+        if isinstance(flops, bool) or not isinstance(flops, (int, float)) or flops <= 0:
             continue
         peak_key = _DTYPE_PEAK_KEY.get(str(dtype).lower())
         peak = p_peak.get(peak_key) if peak_key else None
@@ -119,7 +146,7 @@ def _compute_sol_us(
     sol_us = sol_s * 1e6
     if isinstance(floor_us, (int, float)) and floor_us > 0:
         sol_us = max(sol_us, float(floor_us))
-    return round(sol_us, 2)
+    return _round_us(sol_us)
 
 
 def _resolve_dtype_from_metadata(metadata: dict[str, Any]) -> str:
@@ -159,13 +186,19 @@ def _extract_prod_perf(
             continue
         if "performance_us" in perf_raw:
             t_us = perf_raw.get("performance_us")
-            if isinstance(t_us, (int, float)) and t_us > 0:
+            if not isinstance(t_us, bool) and isinstance(t_us, (int, float)) and t_us > 0:
                 raw_hw = perf_raw.get("hardware_key") or default_hw_id or ""
                 sku = _match_hw_name(str(raw_hw), hardware_names) or str(raw_hw) or "default"
                 prod_by_sku.setdefault(sku, {})[sid] = perf_raw
         else:
             for raw_sku, perf in perf_raw.items():
-                if isinstance(perf, dict) and isinstance(perf.get("performance_us"), (int, float)):
+                t_val = perf.get("performance_us") if isinstance(perf, dict) else None
+                if (
+                    isinstance(perf, dict)
+                    and not isinstance(t_val, bool)
+                    and isinstance(t_val, (int, float))
+                    and t_val > 0
+                ):
                     sku = _match_hw_name(str(raw_sku), hardware_names) or str(raw_sku)
                     prod_by_sku.setdefault(sku, {})[sid] = perf
 
@@ -210,6 +243,8 @@ def _extract_roofline(
     roofline_shapes: dict[str, dict[str, Any]] = {}
     if not roofline_path.is_file():
         return roofline_summary, roofline_shapes
+    if roofline_path.is_symlink():
+        raise ValueError(f"Refusing symlinked roofline file: {roofline_path}")
 
     roofline = json.loads(roofline_path.read_text(encoding="utf-8"))
     roof_shapes = roofline.get("shapes", {})
@@ -236,9 +271,9 @@ def _extract_roofline(
         sol_us_map: dict[str, float] = {}
         if isinstance(saved_sol, dict):
             for k, v in saved_sol.items():
-                if isinstance(v, (int, float)):
+                if not isinstance(v, bool) and isinstance(v, (int, float)) and v >= 0:
                     mapped = _match_hw_name(str(k), hw_names) or str(k)
-                    sol_us_map[mapped] = round(float(v) * 1000.0, 2)
+                    sol_us_map[mapped] = _round_us(float(v) * 1000.0)
         # Fill missing hardware SKUs dynamically from W/Q so Hardware View stays complete.
         for hw_name, hw_cfg in hardware_configs.items():
             if hw_name not in sol_us_map and (total_w > 0 or total_q > 0):
@@ -309,18 +344,21 @@ def _extract_v2(
     total_prod_perf_shapes = 0
     total_traffic_samples = 0
 
+    data_root_resolved = DATA_DIR.resolve()
     # Pre-seed shared operators from data/operators/<op_id>/reference.py
     if operators_dir.is_dir():
         for op_dir in sorted(operators_dir.iterdir()):
-            if not op_dir.is_dir():
+            if op_dir.is_symlink() or not op_dir.is_dir():
                 continue
             ref_path = op_dir / "reference.py"
             if not ref_path.is_file():
                 continue
-            shared_ops_map[op_dir.name] = {
-                "id": op_dir.name,
-                "name": op_dir.name,
-                "display_name": op_dir.name,
+            safe_op_id = _safe_id(op_dir.name, "operator_id")
+            shared_input_path = op_dir / "input.py"
+            shared_ops_map[safe_op_id] = {
+                "id": safe_op_id,
+                "name": safe_op_id,
+                "display_name": safe_op_id,
                 "description": "",
                 "operator_family": "",
                 "dtype": "",
@@ -331,10 +369,10 @@ def _extract_v2(
                 "collection_ids": [],
                 "shapes": 0,
                 "importance": 0.0,
-                "reference_code": ref_path.read_text(encoding="utf-8"),
+                "reference_code": _safe_read_text(ref_path, data_root_resolved),
                 "input_code": (
-                    (op_dir / "input.py").read_text(encoding="utf-8")
-                    if (op_dir / "input.py").is_file()
+                    _safe_read_text(shared_input_path, data_root_resolved)
+                    if shared_input_path.is_file()
                     else ""
                 ),
                 "roofline": None,
@@ -347,28 +385,86 @@ def _extract_v2(
 
     if collections_dir.is_dir():
         for col_dir in sorted(collections_dir.iterdir()):
-            if not col_dir.is_dir():
+            if col_dir.is_symlink() or not col_dir.is_dir():
                 continue
             manifest_path = col_dir / "collection.json"
             if not manifest_path.is_file():
                 continue
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            col_id = col_dir.name
-            col_hw_raw = str(manifest.get("hardware_profile_id") or "")
+            manifest = json.loads(_safe_read_text(manifest_path, data_root_resolved))
+            col_id = _safe_id(col_dir.name, "collection_id")
+            deployment = (
+                manifest.get("deployment")
+                if isinstance(manifest.get("deployment"), dict)
+                else manifest
+            )
+            col_hw_raw = str(
+                deployment.get("hardware_profile_id")
+                or manifest.get("hardware_profile_id")
+                or ""
+            )
             col_hw = _match_hw_name(col_hw_raw, hw_names) or col_hw_raw
             stage = str(manifest.get("stage") or "unknown")
             traffic = manifest.get("traffic") if isinstance(manifest.get("traffic"), dict) else {}
             sample_count = traffic.get("sample_count")
-            if isinstance(sample_count, int):
+            if isinstance(sample_count, int) and not isinstance(sample_count, bool):
                 total_traffic_samples += sample_count
+
+            raw_model = (
+                deployment.get("model")
+                if isinstance(deployment.get("model"), dict)
+                else (manifest.get("model") if isinstance(manifest.get("model"), dict) else {})
+            )
+            norm_model = {
+                **raw_model,
+                "name": str(raw_model.get("name") or raw_model.get("id") or ""),
+                "quantization": str(
+                    raw_model.get("quantization")
+                    or raw_model.get("weight_quantization")
+                    or raw_model.get("runtime_dtype")
+                    or ""
+                ),
+            }
+            raw_runtime = (
+                deployment.get("runtime")
+                if isinstance(deployment.get("runtime"), dict)
+                else (manifest.get("runtime") if isinstance(manifest.get("runtime"), dict) else {})
+            )
+            norm_runtime = {
+                **raw_runtime,
+                "engine": str(raw_runtime.get("engine") or raw_runtime.get("framework") or ""),
+                "engine_version": str(
+                    raw_runtime.get("engine_version") or raw_runtime.get("version") or ""
+                ),
+            }
+            raw_parallelism = (
+                deployment.get("parallelism")
+                if isinstance(deployment.get("parallelism"), dict)
+                else (
+                    manifest.get("parallelism")
+                    if isinstance(manifest.get("parallelism"), dict)
+                    else {}
+                )
+            )
+            serving_mode = str(
+                deployment.get("serving_mode") or manifest.get("serving_mode") or ""
+            )
+            accelerator_count = deployment.get("accelerator_count")
+            col_display_name = str(
+                manifest.get("display_name")
+                or (
+                    f"{norm_model['name']} ({stage})"
+                    if norm_model["name"]
+                    else col_id
+                )
+            )
 
             col_ops_dir = col_dir / "operators"
             col_op_entries: list[dict[str, Any]] = []
             col_shape_count = 0
 
-            if col_ops_dir.is_dir():
+            if col_ops_dir.is_dir() and not col_ops_dir.is_symlink():
                 for app_dir in sorted(col_ops_dir.iterdir()):
-                    if not app_dir.is_dir():
+                    if app_dir.is_symlink() or not app_dir.is_dir():
                         continue
                     metadata_path = app_dir / "metadata.json"
                     shape_cases_path = app_dir / "shape_cases.json"
@@ -377,11 +473,11 @@ def _extract_v2(
                     if not metadata_path.is_file() or not shape_cases_path.is_file():
                         continue
 
-                    op_id = app_dir.name
-                    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-                    shape_cases = json.loads(shape_cases_path.read_text(encoding="utf-8"))
+                    op_id = _safe_id(app_dir.name, "operator_id")
+                    metadata = json.loads(_safe_read_text(metadata_path, data_root_resolved))
+                    shape_cases = json.loads(_safe_read_text(shape_cases_path, data_root_resolved))
                     shape_range = (
-                        json.loads(shape_range_path.read_text(encoding="utf-8"))
+                        json.loads(_safe_read_text(shape_range_path, data_root_resolved))
                         if shape_range_path.is_file()
                         else None
                     )
@@ -391,7 +487,20 @@ def _extract_v2(
                         else {}
                     )
                     dtype = _resolve_dtype_from_metadata(metadata)
-                    weight = float(metadata.get("weight") or 0.0)
+                    scoring = (
+                        metadata.get("scoring")
+                        if isinstance(metadata.get("scoring"), dict)
+                        else {}
+                    )
+                    raw_weight = scoring.get("operator_weight")
+                    if raw_weight is None:
+                        raw_weight = metadata.get("weight")
+                    weight = (
+                        float(raw_weight)
+                        if isinstance(raw_weight, (int, float))
+                        and not isinstance(raw_weight, bool)
+                        else 0.0
+                    )
                     family = str(metadata.get("operator_family") or "other")
                     display_name = str(metadata.get("display_name") or op_id)
                     description = str(metadata.get("description") or "")
@@ -400,14 +509,23 @@ def _extract_v2(
                         if isinstance(metadata.get("origin"), dict)
                         else {}
                     )
-                    engine = str(origin.get("engine") or origin.get("framework") or "unknown")
-                    entrypoint = str(
-                        origin.get("entrypoint")
-                        or origin.get("symbol")
-                        or origin.get("module")
-                        or ""
+                    engine = str(
+                        origin.get("framework")
+                        or origin.get("engine")
+                        or norm_runtime["engine"]
+                        or "unknown"
                     )
+                    orig_mod = str(origin.get("module") or "").strip()
+                    orig_sym = str(origin.get("symbol") or "").strip()
+                    if origin.get("entrypoint"):
+                        entrypoint = str(origin["entrypoint"])
+                    elif orig_mod and orig_sym:
+                        entrypoint = f"{orig_mod}.{orig_sym}"
+                    else:
+                        entrypoint = orig_sym or orig_mod
 
+                    if roofline_path.is_symlink():
+                        raise ValueError(f"Refusing symlinked roofline.json: {roofline_path}")
                     roofline_summary, roofline_shapes = _extract_roofline(
                         roofline_path, shape_cases, cases_meta, hardware_configs
                     )
@@ -423,10 +541,10 @@ def _extract_v2(
                     local_input = app_dir / "input.py"
                     shared_input = operators_dir / op_id / "input.py"
                     if local_input.is_file():
-                        input_code = local_input.read_text(encoding="utf-8")
+                        input_code = _safe_read_text(local_input, data_root_resolved)
                         input_source = "collection"
                     elif shared_input.is_file():
-                        input_code = shared_input.read_text(encoding="utf-8")
+                        input_code = _safe_read_text(shared_input, data_root_resolved)
                         input_source = "shared"
                     else:
                         input_code = ""
@@ -481,7 +599,7 @@ def _extract_v2(
                     appearance_record = {
                         "appearance_id": appearance_id,
                         "collection_id": col_id,
-                        "collection_name": str(manifest.get("display_name") or col_id),
+                        "collection_name": col_display_name,
                         "operator_id": op_id,
                         "display_name": display_name,
                         "description": description,
@@ -576,15 +694,16 @@ def _extract_v2(
             collections_out.append(
                 {
                     "id": col_id,
-                    "display_name": str(manifest.get("display_name") or col_id),
+                    "display_name": col_display_name,
                     "description": str(manifest.get("description") or ""),
-                    "schema_version": str(manifest.get("schema_version") or "2.0"),
+                    "schema_version": str(manifest.get("schema_version") or "atrex.collection.v2"),
                     "stage": stage,
                     "hardware_profile_id": col_hw,
-                    "serving_mode": str(manifest.get("serving_mode") or ""),
-                    "model": manifest.get("model") or {},
-                    "parallelism": manifest.get("parallelism") or {},
-                    "runtime": manifest.get("runtime") or {},
+                    "accelerator_count": accelerator_count,
+                    "serving_mode": serving_mode,
+                    "model": norm_model,
+                    "parallelism": raw_parallelism,
+                    "runtime": norm_runtime,
                     "traffic": traffic,
                     "coverage": manifest.get("coverage") or {},
                     "operator_count": len(col_op_entries),
@@ -678,8 +797,9 @@ def _extract_v1(
     total_shapes = 0
     total_prod_perf_shapes = 0
 
+    data_root_resolved = DATA_DIR.resolve()
     for op_dir in sorted(DATA_DIR.iterdir()):
-        if not op_dir.is_dir():
+        if op_dir.is_symlink() or not op_dir.is_dir():
             continue
         metadata_path = op_dir / "metadata.json"
         shapes_path = op_dir / "shapes.json"
@@ -687,8 +807,8 @@ def _extract_v1(
         if not metadata_path.is_file() or not shapes_path.is_file():
             continue
 
-        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-        shapes = json.loads(shapes_path.read_text(encoding="utf-8"))
+        metadata = json.loads(_safe_read_text(metadata_path, data_root_resolved))
+        shapes = json.loads(_safe_read_text(shapes_path, data_root_resolved))
         metadata_shapes = metadata.get("shapes", {})
         if not isinstance(metadata_shapes, dict):
             metadata_shapes = {}
@@ -698,6 +818,8 @@ def _extract_v1(
         imp_info = importance_ops.get(op_dir.name, {})
         origin = metadata.get("origin", {})
         framework = str(origin.get("framework", "unknown")).split("/")[0]
+        if roofline_path.is_symlink():
+            raise ValueError(f"Refusing symlinked roofline.json: {roofline_path}")
         roofline_summary, roofline_shapes = _extract_roofline(
             roofline_path, shapes, metadata_shapes, hardware_configs
         )
@@ -708,8 +830,10 @@ def _extract_v1(
 
         ref_path = op_dir / "reference.py"
         inp_path = op_dir / "input.py"
-        reference_code = ref_path.read_text(encoding="utf-8") if ref_path.is_file() else ""
-        input_code = inp_path.read_text(encoding="utf-8") if inp_path.is_file() else ""
+        reference_code = (
+            _safe_read_text(ref_path, data_root_resolved) if ref_path.is_file() else ""
+        )
+        input_code = _safe_read_text(inp_path, data_root_resolved) if inp_path.is_file() else ""
 
         shape_details: dict[str, dict[str, Any]] = {}
         for sid in _sort_shape_ids(list(shapes.keys())):
@@ -736,11 +860,11 @@ def _extract_v1(
             entry["prod_us"] = prod_us_by_sku or None
             shape_details[sid] = entry
 
-        op_id = str(metadata.get("id") or op_dir.name)
+        op_id = _safe_id(str(metadata.get("id") or op_dir.name), "operator_id")
         weight = round(float(imp_info.get("importance_score", 0.0)), 6)
         app_record = {
-            "appearance_id": f"legacy_v1/{op_dir.name}",
-            "collection_id": "legacy_v1",
+            "appearance_id": op_dir.name,
+            "collection_id": "",
             "collection_name": "Legacy V1",
             "operator_id": op_id,
             "display_name": op_dir.name,
@@ -775,8 +899,8 @@ def _extract_v1(
                 "framework": framework,
                 "stages": [str(imp_info.get("phase") or "")] if imp_info.get("phase") else [],
                 "phase": str(imp_info.get("phase") or ""),
-                "collections_count": 1,
-                "collection_ids": ["legacy_v1"],
+                "collections_count": 0,
+                "collection_ids": [],
                 "shapes": num_shapes,
                 "importance": weight,
                 "roofline": roofline_summary,

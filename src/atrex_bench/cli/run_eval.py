@@ -1708,23 +1708,31 @@ def _stage_abba_reference_bundle(reference_dir: Path, artifact_dir: Path) -> Pat
     bundle = resolve_reference_bundle(reference_dir=reference_dir, require_files=False)
     if not bundle.is_v2:
         return artifact_dir
-    assert bundle.collection_id is not None
-    staged_root = artifact_dir / "_staged_v2"
+    if not bundle.collection_id:
+        raise ValueError(f"Resolved V2 bundle missing collection_id: {reference_dir}")
+    staged_root = (artifact_dir / "_staged_v2").resolve()
     staged_op_dir = staged_root / "operators" / bundle.operator_id
     staged_collection_dir = staged_root / "collections" / bundle.collection_id
     staged_appearance_dir = staged_collection_dir / "operators" / bundle.operator_id
+    if not staged_appearance_dir.resolve().is_relative_to(staged_root):
+        raise ValueError(f"Staged ABBA appearance path escapes {staged_root}")
     staged_op_dir.mkdir(parents=True, exist_ok=True)
     staged_appearance_dir.mkdir(parents=True, exist_ok=True)
 
+    def _copy_safe(src: Path, dst: Path) -> None:
+        if src.is_symlink():
+            raise ValueError(f"Refusing to stage symlinked ABBA reference file: {src}")
+        shutil.copy2(src, dst)
+
     if bundle.reference_path.is_file():
-        shutil.copy2(bundle.reference_path, staged_op_dir / "reference.py")
+        _copy_safe(bundle.reference_path, staged_op_dir / "reference.py")
     if bundle.collection_path is not None and bundle.collection_path.is_file():
-        shutil.copy2(bundle.collection_path, staged_collection_dir / "collection.json")
+        _copy_safe(bundle.collection_path, staged_collection_dir / "collection.json")
     if bundle.input_path.is_file():
         if bundle.input_path.parent == bundle.reference_path.parent:
-            shutil.copy2(bundle.input_path, staged_op_dir / "input.py")
+            _copy_safe(bundle.input_path, staged_op_dir / "input.py")
         else:
-            shutil.copy2(bundle.input_path, staged_appearance_dir / "input.py")
+            _copy_safe(bundle.input_path, staged_appearance_dir / "input.py")
     for source in (
         bundle.shapes_path,
         bundle.shape_range_path,
@@ -1732,7 +1740,7 @@ def _stage_abba_reference_bundle(reference_dir: Path, artifact_dir: Path) -> Pat
         bundle.roofline_path,
     ):
         if source is not None and source.is_file():
-            shutil.copy2(source, staged_appearance_dir / source.name)
+            _copy_safe(source, staged_appearance_dir / source.name)
     return staged_appearance_dir
 
 

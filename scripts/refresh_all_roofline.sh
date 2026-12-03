@@ -54,7 +54,7 @@ if [[ ! -f "$HW" ]]; then
   exit 2
 fi
 
-SKU_STEM="$(basename "$HW" .yaml)"
+SKU_STEM="$(basename -- "$HW" .yaml)"
 LOG_DIR="${LOG_DIR:-logs}"
 mkdir -p "$LOG_DIR"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -147,13 +147,18 @@ def _load_json(path: Path) -> dict[str, Any]:
     return raw
 
 
-def _primary_dtype(op_dir: Path) -> str:
+def _shape_dtype(op_dir: Path, shape_id: str) -> str:
     metadata_path = op_dir / "metadata.json"
     if metadata_path.exists():
         metadata = _load_json(metadata_path)
+        cases = metadata.get("cases")
+        if isinstance(cases, dict) and isinstance(cases.get(shape_id), dict):
+            case_dtype = cases[shape_id].get("dtype_compute")
+            if isinstance(case_dtype, str) and case_dtype.strip():
+                return case_dtype.strip()
         dtype = metadata.get("dtype")
-        if isinstance(dtype, str) and dtype:
-            return dtype
+        if isinstance(dtype, str) and dtype.strip():
+            return dtype.strip()
     return "bf16"
 
 
@@ -233,14 +238,16 @@ def _actual_wq(input_kwargs: dict[str, Any], dtype_size: int) -> tuple[int, int,
 
 def main() -> None:
     op_dir = Path(sys.argv[1])
+    if op_dir.is_symlink():
+        raise ValueError(f"Refusing symlinked operator dir: {op_dir}")
     roofline_path = op_dir / "roofline.json"
+    if roofline_path.is_symlink():
+        raise ValueError(f"Refusing symlinked roofline.json: {roofline_path}")
     shapes_path = op_dir / "shape_cases.json"
     if not shapes_path.is_file():
         shapes_path = op_dir / "shapes.json"
     roofline = _load_json(roofline_path)
     shape_defs = _load_json(shapes_path)
-    dtype = _primary_dtype(op_dir)
-    dtype_size = _dtype_size(dtype)
     shapes_block = roofline.setdefault("shapes", {})
     if not isinstance(shapes_block, dict):
         raise ValueError(f"{roofline_path}: top-level 'shapes' must be a JSON object")
@@ -256,6 +263,8 @@ def main() -> None:
         input_kwargs = shape_def.get("input_kwargs")
         if not isinstance(input_kwargs, dict):
             raise ValueError(f"{shapes_path}: shape {shape_id!r} missing input_kwargs")
+        dtype = _shape_dtype(op_dir, shape_id)
+        dtype_size = _dtype_size(dtype)
         flops, read_bytes, write_bytes = _actual_wq(input_kwargs, dtype_size)
         shape_entry = shapes_block.setdefault(shape_id, {})
         if not isinstance(shape_entry, dict):
@@ -292,13 +301,17 @@ PY
 } | tee -a "$LOG_FILE"
 
 i=0
-for op in "${ops[@]}"; do
+for op in ${ops[@]+"${ops[@]}"}; do
   if [[ $interrupted -eq 1 ]]; then
     break
   fi
-  i=$((i + 1))
   op_trimmed="${op%/}"
-  op_name="$(basename "$op_trimmed")"
+  if [[ -L "$op_trimmed" ]]; then
+    echo "[refresh-all] refusing symlinked operator dir: $op_trimmed" | tee -a "$LOG_FILE" >&2
+    continue
+  fi
+  i=$((i + 1))
+  op_name="$(basename -- "$op_trimmed")"
   if [[ $is_v2_layout -eq 1 ]]; then
     rel_col="${op_trimmed#"$DATA_DIR"/collections/}"
     display_name="${rel_col/\/operators\///}"
@@ -313,8 +326,8 @@ for op in "${ops[@]}"; do
     prep_rc=${PIPESTATUS[0]}
     if [[ $prep_rc -eq 0 ]]; then
       python scripts/roofline.py \
-          --operator "$op_trimmed" \
-          --hardware "$HW" \
+          --operator="$op_trimmed" \
+          --hardware="$HW" \
           --skip-wq 2>&1 | tee -a "$LOG_FILE"
       rc=${PIPESTATUS[0]}
     else
@@ -322,8 +335,8 @@ for op in "${ops[@]}"; do
     fi
   else
     python scripts/roofline.py \
-        --operator "$op_trimmed" \
-        --hardware "$HW" \
+        --operator="$op_trimmed" \
+        --hardware="$HW" \
         --estimate-device cuda 2>&1 | tee -a "$LOG_FILE"
     rc=${PIPESTATUS[0]}
   fi

@@ -116,7 +116,10 @@
     "cases": {
       "type": "object",
       "minProperties": 1,
-      "propertyNames": { "minLength": 1 },
+      "propertyNames": {
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+      },
       "additionalProperties": {
         "type": "object",
         "properties": {

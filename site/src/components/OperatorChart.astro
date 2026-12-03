@@ -7,7 +7,7 @@ const chartData = {
   values: sorted.map((a: any) => (a.weight || 0) * 100),
   dtypes: sorted.map((a: any) => a.dtype || 'unknown'),
 };
-const chartHeight = Math.max(220, Math.min(650, sorted.length * 34 + 80));
+const chartHeight = Math.max(220, sorted.length * 34 + 80);
 ---
 
 {sorted.length > 0 && (
@@ -32,8 +32,13 @@ const chartHeight = Math.max(220, Math.min(650, sorted.length * 34 + 80));
 
   const canvas = document.getElementById('importance-chart') as HTMLCanvasElement | null;
   if (canvas) {
-    const data = JSON.parse(canvas.dataset.chart || '{}');
-    if (Array.isArray(data.labels) && data.labels.length > 0) {
+    let data: { labels?: string[]; values?: number[]; dtypes?: string[] } = {};
+    try {
+      data = JSON.parse(canvas.dataset.chart || '{}');
+    } catch {
+      data = {};
+    }
+    if (Array.isArray(data.labels) && data.labels.length > 0 && Array.isArray(data.values) && Array.isArray(data.dtypes)) {
       const dtypeColors: Record<string, string> = {
         'bf16': 'rgba(59, 130, 246, 0.7)',
         'fp16': 'rgba(6, 182, 212, 0.7)',

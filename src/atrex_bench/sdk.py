@@ -20,12 +20,6 @@ from atrex_bench.dataset.resolver import resolve_reference_bundle
 _PATH_CONFIG_KEYS = frozenset(
     {"input", "baseline_input", "reference_dir", "data_dir", "output", "checkpoint_dir"}
 )
-_REFERENCE_FILENAMES = (
-    "reference.py",
-    "input.py",
-    "shapes.json",
-    "metadata.json",
-)
 _EVAL_MODE_CANDIDATE = "candidate"
 _EVAL_MODE_ABBA = "abba"
 _EVAL_MODE_TORCH_COMPILE = "torch_compile_reference"

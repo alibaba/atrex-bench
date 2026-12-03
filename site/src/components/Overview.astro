@@ -4,8 +4,8 @@
 <section class="page-section">
   <div class="page-container">
     <h2 class="section-heading !mt-0" data-i18n="overview.title">Why Atrex-Bench?</h2>
-    <p lang="en" class="text-gray-400 mb-6">
-      A <em class="text-gray-200">production-grade</em> kernel benchmark sets a specific bar: operators must be reusable without conflating shapes from unrelated deployments; evaluation shapes must stay hidden so kernels generalize across the declared domain; and scoring must give a unitless measure of hardware roofline utilization.
+    <p lang="en" class="text-gray-400 mb-6" data-i18n="overview.intro">
+      Unlike existing operator benchmarks that mix unrelated shapes in flat directories, Atrex-Bench separates reusable Operator computation definitions from deployment-scoped Collection workloads — keeping every benchmark tied to a real model, stage, parallelism layout, and accelerator.
     </p>
 
     <div class="grid md:grid-cols-3 gap-6 mb-12">
@@ -15,7 +15,7 @@
         </div>
         <h3 class="subsection-heading" data-i18n="overview.feature1.title">Operator + Collection Architecture</h3>
         <p lang="en" class="text-gray-400 text-sm" data-i18n="overview.feature1.desc">
-          Shared PyTorch operator definitions live once under data/operators/, while each deployment Collection defines its own stage, parallelism, weights, shape domain, and roofline bounds.
+          Shared PyTorch references live once under data/operators/&lt;op_id&gt;/, while each deployment scenario (model × stage × hardware × parallelism) defines its own weights, input builder, shape_range, and hidden shape_cases under data/collections/&lt;cid&gt;/.
         </p>
       </div>
 
@@ -25,7 +25,7 @@
         </div>
         <h3 class="subsection-heading" data-i18n="overview.feature2.title">Hidden Evaluation Shapes</h3>
         <p lang="en" class="text-gray-400 text-sm" data-i18n="overview.feature2.desc">
-          Generation agents only see reference.py, input.py, and shape_range.json. Concrete evaluation suites (shape_cases.json), provenance, and SOL targets are withheld by design.
+          Generation-stage agents only see reference.py, input.py, and shape_range.json. Concrete evaluation cases (shape_cases.json), provenance (metadata.json), and roofline targets (roofline.json) remain hidden.
         </p>
       </div>
 
@@ -33,9 +33,9 @@
         <div class="w-10 h-10 rounded-lg bg-brand-900/50 flex items-center justify-center mb-4 text-brand-400 group-hover:bg-brand-800/50 transition-colors">
           <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 7h8m0 0v8m0-8l-8 8-4-4-6 6"/></svg>
         </div>
-        <h3 class="subsection-heading" data-i18n="overview.feature3.title">Roofline-Normalized Metrics</h3>
+        <h3 class="subsection-heading" data-i18n="overview.feature3.title">Roofline-Based Evaluation</h3>
         <p lang="en" class="text-gray-400 text-sm" data-i18n="overview.feature3.desc">
-          Performance is scored as roofline achievement S = T_SOL / T_candidate per (collection, operator, shape), weighted by each collection's real production GPU time share.
+          Performance is scored against the hardware roofline Speed-of-Light lower bound (W/Q/P_peak/B_peak), giving absolute hardware utilization metrics across Triton, Gluon, FlyDSL, and CuteDSL.
         </p>
       </div>
     </div>

@@ -119,16 +119,31 @@ def _metadata_shape_entries(metadata: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
+def _collection_hardware_profile_id(
+    collection_manifest: dict[str, Any] | None,
+) -> str | None:
+    if not isinstance(collection_manifest, dict):
+        return None
+    deployment = collection_manifest.get("deployment")
+    if isinstance(deployment, dict):
+        hw_id = deployment.get("hardware_profile_id")
+        if isinstance(hw_id, str) and hw_id.strip():
+            return hw_id.strip()
+    hw_id = collection_manifest.get("hardware_profile_id")
+    if isinstance(hw_id, str) and hw_id.strip():
+        return hw_id.strip()
+    return None
+
+
 def _metadata_hardware_aliases(
     metadata: dict[str, Any],
     collection_manifest: dict[str, Any] | None = None,
 ) -> list[str]:
     aliases: list[str] = []
 
-    if isinstance(collection_manifest, dict):
-        hw_id = collection_manifest.get("hardware_profile_id")
-        if isinstance(hw_id, str) and hw_id.strip():
-            aliases.append(hw_id.strip())
+    col_hw = _collection_hardware_profile_id(collection_manifest)
+    if col_hw is not None:
+        aliases.append(col_hw)
 
     trace_filter = metadata.get("trace_filter")
     if isinstance(trace_filter, dict):
@@ -204,13 +219,8 @@ def _production_perf_us(
                 if isinstance(hw_key, str) and hw_key.strip():
                     if not _match_hardware_alias(hw_key, [hardware_name]):
                         return None
-                elif isinstance(collection_manifest, dict):
-                    col_hw = collection_manifest.get("hardware_profile_id")
-                    if (
-                        isinstance(col_hw, str)
-                        and col_hw.strip()
-                        and not _match_hardware_alias(col_hw, [hardware_name])
-                    ):
+                elif (col_hw := _collection_hardware_profile_id(collection_manifest)) is not None:
+                    if not _match_hardware_alias(col_hw, [hardware_name]):
                         return None
                 value = perf.get("performance_us")
                 if isinstance(value, (int, float)) and value > 0:
@@ -486,7 +496,19 @@ def _operator_dirs(
             dirs.append(bundle.reference_dir)
         return dirs, "v2"
     if selected:
-        return [data_root / name for name in selected], "v1"
+        root_resolved = data_root.resolve()
+        dirs = []
+        for name in selected:
+            cleaned = name.strip()
+            if not cleaned or cleaned in {".", ".."} or "/" in cleaned or "\\" in cleaned:
+                raise ValueError(f"operator must be a single path segment: {name!r}")
+            candidate = data_root / cleaned
+            if candidate.is_symlink() or (
+                candidate.exists() and not candidate.resolve().is_relative_to(root_resolved)
+            ):
+                raise ValueError(f"operator path escapes data_root: {name!r}")
+            dirs.append(candidate)
+        return dirs, "v1"
     return sorted(path for path in data_root.iterdir() if path.is_dir()), "v1"
 
 

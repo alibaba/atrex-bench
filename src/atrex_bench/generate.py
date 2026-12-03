@@ -445,12 +445,19 @@ def _workspace_relative_stage_path(source_path: Path) -> Path:
         return Path("external").joinpath(*cleaned_parts)
 
 
+def _assert_not_symlink(path: Path, label: str) -> None:
+    if path.is_symlink():
+        raise ValueError(f"Refusing to stage symlinked {label}: {path}")
+
+
 def _copy_stage_entry(source_path: Path, destination_path: Path) -> None:
     """Copy a whitelist-staged file or directory into the temp workspace."""
-
+    _assert_not_symlink(source_path, "stage entry")
     if source_path.is_dir():
+        for entry in source_path.rglob("*"):
+            _assert_not_symlink(entry, "stage entry")
         destination_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(source_path, destination_path)
+        shutil.copytree(source_path, destination_path, symlinks=False)
         return
     destination_path.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source_path, destination_path)
@@ -503,14 +510,17 @@ def stage_generation_access(
         input_dir.mkdir()
 
         staged_template_path = prompt_dir / template_path.name
+        _assert_not_symlink(template_path, "prompt template")
         shutil.copy2(template_path, staged_template_path)
 
         # Stage constraints.md next to the template: every prompt instructs the
         # agent to "complete the optimization goals defined in constraints.md",
         # so it must be visible in the workspace alongside the prompt.
         constraints_source = template_path.parent / "constraints.md"
-        if constraints_source.is_file():
-            shutil.copy2(constraints_source, prompt_dir / constraints_source.name)
+        if constraints_source.exists() or constraints_source.is_symlink():
+            _assert_not_symlink(constraints_source, "constraints.md")
+            if constraints_source.is_file():
+                shutil.copy2(constraints_source, prompt_dir / constraints_source.name)
 
         seen_paths = {template_path.resolve()}
 
@@ -521,6 +531,7 @@ def stage_generation_access(
                     f"Shared V2 reference.py not found: {resolved_bundle.reference_path}"
                 )
             for dest_name, src_path in visible_files.items():
+                _assert_not_symlink(src_path, dest_name)
                 shutil.copy2(src_path, input_dir / dest_name)
                 seen_paths.add(src_path.resolve())
             staged_reference_path = input_dir / "reference.py"
@@ -530,6 +541,7 @@ def stage_generation_access(
                 if resolved_bundle is not None
                 else reference_path
             )
+            _assert_not_symlink(actual_reference, "reference.py")
             staged_reference_path = input_dir / actual_reference.name
             shutil.copy2(actual_reference, staged_reference_path)
             seen_paths.add(actual_reference.resolve())
@@ -539,6 +551,8 @@ def stage_generation_access(
             reference_dir = actual_reference.parent
             for sibling_name in _AGENT_VISIBLE_SIBLING_FILES:
                 sibling_source = reference_dir / sibling_name
+                if sibling_source.is_symlink():
+                    raise ValueError(f"Refusing to stage symlinked sibling: {sibling_source}")
                 if not sibling_source.is_file():
                     continue
                 sibling_resolved = sibling_source.resolve()
@@ -897,7 +911,6 @@ def generate_kernel(
         if resolved_bundle is not None
         else reference_path
     )
-    prompt_text = render_prompt(template_path, actual_reference_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     trace_path = get_generation_trace_path(output_path)
     bundle_path = get_generation_bundle_path(output_path)
@@ -918,6 +931,8 @@ def generate_kernel(
         stage_paths=stage_paths,
         bundle=resolved_bundle,
     ) as access:
+        staged_ref_for_prompt = access.reference_path.relative_to(access.workspace_root)
+        prompt_text = render_prompt(access.template_path, staged_ref_for_prompt)
         run = run_generator_cli(
             prompt_text,
             cli=cli,

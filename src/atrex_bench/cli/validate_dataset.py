@@ -11,6 +11,13 @@ from pathlib import Path
 from atrex_bench.dataset.validation import ValidationError, validate_dataset
 
 
+def _default_path(repo_root: Path, relative: Path) -> Path:
+    candidate = repo_root / relative
+    if candidate.exists():
+        return candidate
+    return relative
+
+
 def main(argv: list[str] | None = None) -> int:
     repo_root = Path(__file__).resolve().parents[3]
     parser = argparse.ArgumentParser(
@@ -19,13 +26,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--data-dir",
         type=Path,
-        default=repo_root / "data",
+        default=_default_path(repo_root, Path("data")),
         help="Path to the dataset root directory (default: data)",
     )
     parser.add_argument(
         "--hardware-dir",
         type=Path,
-        default=repo_root / "configs" / "hardware",
+        default=_default_path(repo_root, Path("configs") / "hardware"),
         help="Directory of hardware profile YAML files (default: configs/hardware)",
     )
     parser.add_argument(

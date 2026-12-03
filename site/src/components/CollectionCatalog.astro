@@ -11,18 +11,17 @@ const hardwareIds = [...new Set(collections.map((c: any) => c.hardware_profile_i
 function stageBadge(stage: string) {
   if (stage === 'prefill') return 'bg-blue-900/40 text-blue-300 border-blue-800';
   if (stage === 'decode') return 'bg-purple-900/40 text-purple-300 border-purple-800';
-  if (stage === 'mixed') return 'bg-amber-900/40 text-amber-300 border-amber-800';
+  if (stage === 'hybrid' || stage === 'mixed') return 'bg-amber-900/40 text-amber-300 border-amber-800';
   return 'bg-gray-800 text-gray-300 border-gray-700';
 }
 
 function fmtParallelism(p: Record<string, any> | undefined): string {
   if (!p || typeof p !== 'object') return '—';
-  const parts: string[] = [];
-  for (const key of ['tp', 'pp', 'ep', 'dp', 'cp']) {
-    if (typeof p[key] === 'number' && p[key] > 1) {
-      parts.push(`${key.toUpperCase()}${p[key]}`);
-    }
-  }
+  const numericKeys = ['tp', 'pp', 'ep', 'dp', 'cp'].filter((k) => typeof p[k] === 'number');
+  if (numericKeys.length === 0) return '—';
+  const parts = numericKeys
+    .filter((k) => p[k] > 1)
+    .map((k) => `${k.toUpperCase()}${p[k]}`);
   return parts.length > 0 ? parts.join(' · ') : 'TP1';
 }
 ---
@@ -69,12 +68,12 @@ function fmtParallelism(p: Record<string, any> | undefined): string {
 
         <div class="grid md:grid-cols-2 gap-6" id="collection-grid">
           {collections.map((col: any) => {
-            const coveragePct = typeof col.coverage?.captured_kernel_time_ratio === 'number'
+            const coverageLabel = typeof col.coverage?.captured_kernel_time_ratio === 'number'
               ? `${(col.coverage.captured_kernel_time_ratio * 100).toFixed(1)}%`
-              : '—';
-            const modelName = col.model?.name || col.model?.family || '—';
-            const quant = col.model?.quantization || '';
-            const engine = col.runtime?.engine || '—';
+              : (col.coverage?.scope || '—');
+            const modelName = col.model?.id || col.model?.name || col.model?.family || '—';
+            const quant = col.model?.weight_quantization || col.model?.quantization || col.model?.runtime_dtype || '';
+            const engine = col.runtime?.framework || col.runtime?.engine || '—';
             const topOps = (col.operators || []).slice(0, 4);
             return (
               <a href={`${base}/collection/${col.id}`}
@@ -110,7 +109,7 @@ function fmtParallelism(p: Record<string, any> | undefined): string {
                   </div>
                   <div>
                     <div class="text-gray-500">Coverage</div>
-                    <div class="text-gray-200 font-mono">{coveragePct}</div>
+                    <div class="text-gray-200 font-mono truncate" title={coverageLabel}>{coverageLabel}</div>
                   </div>
                 </div>
 
@@ -133,7 +132,7 @@ function fmtParallelism(p: Record<string, any> | undefined): string {
                     {topOps.map((op: any) => (
                       <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-gray-800/70 text-gray-300 text-xs font-mono">
                         <span>{op.operator_id}</span>
-                        <span class="text-brand-400">{(op.weight * 100).toFixed(0)}%</span>
+                        <span class="text-brand-400">{((op.weight || 0) * 100).toFixed(0)}%</span>
                       </span>
                     ))}
                   </div>

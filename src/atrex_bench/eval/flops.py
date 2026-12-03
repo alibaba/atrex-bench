@@ -688,9 +688,13 @@ def estimate_theoretical_flops(
     try:
         resolved_device = get_device(device)
         actual_reference_path = (
-            resolved_bundle.reference_path
-            if resolved_bundle is not None
-            else reference_path
+            reference_path
+            if reference_path.is_file()
+            else (
+                resolved_bundle.reference_path
+                if resolved_bundle is not None
+                else reference_path
+            )
         )
         shapes_path = (
             resolved_bundle.shapes_path

@@ -94,6 +94,7 @@ def _validate_single_segment(name: str, field: str) -> str:
     cleaned = name.strip()
     if (
         not cleaned
+        or "\x00" in cleaned
         or cleaned in {".", ".."}
         or "/" in cleaned
         or "\\" in cleaned
@@ -101,6 +102,14 @@ def _validate_single_segment(name: str, field: str) -> str:
     ):
         raise ValueError(f"{field} must be a single path segment: {name!r}")
     return cleaned
+
+
+def _reject_symlink(path: Path, root: Path | None = None) -> None:
+    if path.is_symlink():
+        raise ValueError(f"Refusing symlinked dataset path: {path}")
+    if root is not None and path.exists():
+        if not path.resolve().is_relative_to(root.resolve()):
+            raise ValueError(f"Dataset path escapes root {root}: {path}")
 
 
 def is_v2_appearance_dir(path: Path) -> bool:
@@ -170,6 +179,15 @@ def resolve_reference_bundle(
         collection_dir = root / "collections" / collection_name
         appearance_dir = collection_dir / "operators" / operator_name
         shared_op_dir = root / "operators" / operator_name
+        for candidate_dir in (
+            root / "collections",
+            collection_dir,
+            collection_dir / "operators",
+            appearance_dir,
+            root / "operators",
+            shared_op_dir,
+        ):
+            _reject_symlink(candidate_dir, root)
         if require_files and not collection_dir.is_dir():
             raise FileNotFoundError(f"Collection directory not found: {collection_dir}")
         if require_files and not appearance_dir.is_dir():
@@ -196,18 +214,22 @@ def resolve_reference_bundle(
     else:
         if reference_dir is None:
             raise ValueError("Either reference_dir or (collection, operator) must be provided")
+        _reject_symlink(reference_dir)
         resolved = reference_dir.resolve()
         if require_files and not resolved.is_dir():
             raise FileNotFoundError(f"Reference directory not found: {reference_dir}")
         if is_v2_appearance_dir(resolved):
             collection_dir = resolved.parents[1]
             data_root = resolved.parents[3]
-            operator_name = resolved.name
+            collection_name = _validate_single_segment(collection_dir.name, "collection")
+            operator_name = _validate_single_segment(resolved.name, "operator")
             shared_op_dir = data_root / "operators" / operator_name
+            for candidate_dir in (collection_dir, resolved, shared_op_dir):
+                _reject_symlink(candidate_dir, data_root)
             bundle = ResolvedReferenceBundle(
                 layout="v2",
                 operator_id=operator_name,
-                collection_id=collection_dir.name,
+                collection_id=collection_name,
                 reference_dir=resolved,
                 data_root=data_root,
                 reference_path=shared_op_dir / "reference.py",
@@ -240,6 +262,20 @@ def resolve_reference_bundle(
                 ),
             )
 
+    containment_root = bundle.data_root if bundle.is_v2 else bundle.reference_dir
+    for candidate_file in (
+        bundle.reference_path,
+        bundle.input_path,
+        bundle.shapes_path,
+        bundle.shape_range_path,
+        bundle.metadata_path,
+        bundle.roofline_path,
+        bundle.collection_path,
+        bundle.solution_path,
+    ):
+        if candidate_file is not None:
+            _reject_symlink(candidate_file, containment_root)
+
     if require_files:
         for path in bundle.required_eval_files().values():
             if not path.is_file():
@@ -264,7 +300,8 @@ def iter_v2_appearances(
     require_files: bool = False,
 ) -> list[ResolvedReferenceBundle]:
     """Enumerate V2 collection operator appearances under *data_root*."""
-    collections_root = data_root.resolve() / "collections"
+    resolved_root = data_root.resolve()
+    collections_root = resolved_root / "collections"
     if not collections_root.is_dir():
         return []
     if collection is not None:
@@ -273,24 +310,31 @@ def iter_v2_appearances(
         collection_dirs = sorted(
             entry
             for entry in collections_root.iterdir()
-            if entry.is_dir()
+            if not entry.is_symlink()
+            and entry.is_dir()
             and ((entry / "collection.json").is_file() or (entry / "operators").is_dir())
         )
     bundles: list[ResolvedReferenceBundle] = []
     for collection_dir in collection_dirs:
         operators_dir = collection_dir / "operators"
-        if not operators_dir.is_dir():
+        if collection_dir.is_symlink() or operators_dir.is_symlink() or not operators_dir.is_dir():
             continue
         if operator is not None:
             op_dirs = [operators_dir / _validate_single_segment(operator, "operator")]
         else:
-            op_dirs = sorted(entry for entry in operators_dir.iterdir() if entry.is_dir())
+            op_dirs = sorted(
+                entry
+                for entry in operators_dir.iterdir()
+                if not entry.is_symlink() and entry.is_dir()
+            )
         for op_dir in op_dirs:
-            if not op_dir.is_dir():
+            if op_dir.is_symlink() or not op_dir.is_dir():
                 continue
             bundles.append(
                 resolve_reference_bundle(
-                    reference_dir=op_dir,
+                    data_dir=resolved_root,
+                    collection=collection_dir.name,
+                    operator=op_dir.name,
                     require_files=require_files,
                 )
             )
@@ -302,16 +346,25 @@ def resolve_metadata_dtype(
     *,
     shape_id: str | None = None,
 ) -> str | None:
-    """Resolve a primary compute dtype from either V1 or V2 metadata.json."""
+    """Resolve a primary compute dtype from either V1 or V2 metadata.json.
+
+    When *shape_id* is provided, per-case ``cases[shape_id].dtype_compute``
+    takes precedence over top-level ``dtype`` so mixed-precision V2 operators
+    resolve accurately per shape.
+    """
+    cases = metadata.get("cases")
+    if (
+        shape_id is not None
+        and isinstance(cases, Mapping)
+        and isinstance(cases.get(shape_id), Mapping)
+    ):
+        case_dtype = cases[shape_id].get("dtype_compute")
+        if isinstance(case_dtype, str) and case_dtype.strip():
+            return case_dtype.strip()
     top_dtype = metadata.get("dtype")
     if isinstance(top_dtype, str) and top_dtype.strip():
         return top_dtype.strip()
-    cases = metadata.get("cases")
     if isinstance(cases, Mapping):
-        if shape_id is not None and isinstance(cases.get(shape_id), Mapping):
-            case_dtype = cases[shape_id].get("dtype_compute")
-            if isinstance(case_dtype, str) and case_dtype.strip():
-                return case_dtype.strip()
         observed = {
             row["dtype_compute"].strip()
             for row in cases.values()
@@ -321,7 +374,7 @@ def resolve_metadata_dtype(
         }
         if len(observed) == 1:
             return next(iter(observed))
-        if observed:
+        if observed and shape_id is None:
             return "+".join(sorted(observed))
     return None
 

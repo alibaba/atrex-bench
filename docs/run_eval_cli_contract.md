@@ -10,7 +10,7 @@ python scripts/run_eval.py --config /abs/path/run_eval.json
 
 Existing public CLI options remain supported. Explicit CLI options take precedence over the config. Absolute paths are recommended for all path fields.
 
-For both CLI and SDK calls, relative `input`, `reference_dir`, and `output` paths
+For both CLI and SDK calls, relative `input`, `reference_dir`, `data_dir`, and `output` paths
 are resolved against the caller's working directory before starting workers
 (not against the config file or package directory). A relative `checkpoint_dir`
 is instead based on the current run's artifact directory:
@@ -42,7 +42,7 @@ start an evaluation, the subprocess fails abnormally, or the result artifacts ar
 
 For V2 targets:
 - Artifact directories use `<output>/<timestamp>/<collection>__<operator>/` to avoid collisions when the same shared operator is evaluated across multiple collections.
-- `eval_result.json["kernel"]` includes `"collection"`, `"operator"`, `"id": "<collection>/<operator>"`, `"name": "<operator>"`, and `"dtype"` (resolved from `metadata.json` `cases[*].dtype_compute`).
+- `eval_result.json["kernel"]` includes `"collection"`, `"operator"`, `"id": "<collection>/<operator>"`, `"name": "<operator>"`, and `"dtype"` (resolved from `metadata.json` `cases[*].dtype_compute` with fallback to top-level `dtype`).
 - `shape_selection.source_hashes` hashes `reference.py` (from `data/operators/<op>/`), `input.py` (collection-local or shared fallback), `shape_cases.json`, `metadata.json`, and `collection.json`.
 - Ray Data distribution (`distribution="ray_data"`) automatically snapshots the required V2 mini-tree (`operators/<op>/`, `collections/<cid>/collection.json`, and `collections/<cid>/operators/<op>/`) to workers.
 
@@ -83,7 +83,7 @@ JSON string array; a text file with one ID per line or comma-separated IDs also
 works. The config/SDK form is `"shape_ids": ["0", "2"]`. Explicit CLI selection
 overrides the config. Duplicate, unknown, or empty selections fail before
 workers start. Selection follows the original string-sorted shape order, keeps
-the IDs unchanged, and archives the complete, unchanged `shapes.json`.
+the IDs unchanged, and archives the complete, unchanged `shape_cases.json` (V2) or `shapes.json` (V1).
 
 Candidate full/correctness-only/performance-only, Torch compile, and ABBA all
 support selection. Every ABBA shard executes its own complete A-B-B-A sequence
@@ -544,17 +544,17 @@ python scripts/run_eval.py \
 | `1` | Evaluation failure, runtime error, or configuration validation failure. |
 | `2` | An argparse error involving argument syntax, required options, enum values, or mutually exclusive options. |
 
-Standard output:
+Standard output (where `<kernel>` is `<collection>__<operator>` for V2 or `<operator>` for legacy V1):
 
 ```text
-[OUTPUT] <output>/<timestamp>/<operator>/eval_result.json
+[OUTPUT] <output>/<timestamp>/<kernel>/eval_result.json
 ```
 
 Main artifacts:
 
-- `<output>/<timestamp>/<operator>/eval_result.json`
-- `<output>/<timestamp>/<operator>/staging_manifest.json`
-- `<output>/<timestamp>/<operator>/abba_runs/{00-baseline,01-candidate,02-candidate,03-baseline}/eval_result.json` in ABBA mode
+- `<output>/<timestamp>/<kernel>/eval_result.json`
+- `<output>/<timestamp>/<kernel>/staging_manifest.json`
+- `<output>/<timestamp>/<kernel>/abba_runs/{00-baseline,01-candidate,02-candidate,03-baseline}/eval_result.json` in ABBA mode
 - `clock_lock.json` and `clock_lock_trace.csv` in managed clock-locking mode
 
 Progress logs are written to stderr. Integrations must use both the process exit code and `eval_result.json` to determine the outcome.

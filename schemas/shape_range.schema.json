@@ -41,11 +41,26 @@
       ]
     },
     "domain_spec": {
+      "oneOf": [
+        { "$ref": "#/$defs/typed_domain_spec" },
+        { "$ref": "#/$defs/one_of_domain_spec" }
+      ]
+    },
+    "one_of_domain_spec": {
       "type": "object",
-      "anyOf": [
-        { "required": ["type"] },
-        { "required": ["one_of"] }
-      ],
+      "required": ["one_of"],
+      "additionalProperties": false,
+      "properties": {
+        "one_of": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/value_spec" }
+        }
+      }
+    },
+    "typed_domain_spec": {
+      "type": "object",
+      "required": ["type"],
       "additionalProperties": false,
       "properties": {
         "type": {
@@ -85,11 +100,6 @@
         "required": {
           "type": "array",
           "items": { "type": "string" }
-        },
-        "one_of": {
-          "type": "array",
-          "minItems": 1,
-          "items": { "$ref": "#/$defs/value_spec" }
         }
       }
     },

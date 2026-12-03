@@ -26,13 +26,22 @@ export function getStaticPaths() {
 }
 
 const { op } = Astro.props as { op: any };
-const { hardware = [] } = operatorData as any;
+const { hardware = [], collections = [] } = operatorData as any;
 const hwList = hardware as string[];
+const validCollectionIds = new Set((collections as any[]).map((c) => c.id));
 const hwShort = siteConfig.hwShort;
 const defaultHw = hwList.includes(siteConfig.defaultHw) ? siteConfig.defaultHw : (hwList[0] || '');
-const hwLabels = hwList.map((hw: string) => hwShort[hw] || hw);
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 const appearances = (op.appearances || []) as any[];
+
+function compareShapeIds(a: string, b: string): number {
+  const aNum = /^\d+$/.test(a);
+  const bNum = /^\d+$/.test(b);
+  if (aNum && bNum) return Number(a) - Number(b);
+  if (aNum) return -1;
+  if (bNum) return 1;
+  return a.localeCompare(b);
+}
 
 function dtypeBadge(dtype: string) {
   if (dtype === 'bf16') return 'badge-bf16';
@@ -59,18 +68,20 @@ function fmtVal(v: any): string {
     if (v.length > 8) return `[${v.slice(0, 4).join(', ')}, …] (${v.length})`;
     return `[${v.join(', ')}]`;
   }
+  if (typeof v === 'object') return JSON.stringify(v);
   return String(v);
 }
 
 const refHtml = op.reference_code ? highlight(op.reference_code, 'python') : '';
 const renderedAppearances = appearances.map((app: any) => {
   const details = app.shape_details || {};
-  const shapeIds = Object.keys(details).sort((a, b) => parseInt(a) - parseInt(b));
-  const kwargKeys: string[] = [];
-  if (shapeIds.length > 0) {
-    const ik = details[shapeIds[0]]?.input_kwargs || {};
-    for (const k of Object.keys(ik)) kwargKeys.push(k);
+  const shapeIds = Object.keys(details).sort(compareShapeIds);
+  const kwargSet = new Set<string>();
+  for (const sid of shapeIds) {
+    const ik = details[sid]?.input_kwargs || {};
+    for (const k of Object.keys(ik)) kwargSet.add(k);
   }
+  const kwargKeys = Array.from(kwargSet);
   return {
     ...app,
     details,
@@ -159,9 +170,13 @@ const renderedAppearances = appearances.map((app: any) => {
             <div class="card mb-6 grid sm:grid-cols-4 gap-3 text-xs">
               <div>
                 <div class="text-gray-500">Collection</div>
-                <a href={`${base}/collection/${app.collection_id}`} class="text-brand-300 hover:underline font-mono">
-                  {app.collection_id}
-                </a>
+                {app.collection_id && validCollectionIds.has(app.collection_id) ? (
+                  <a href={`${base}/collection/${app.collection_id}`} class="text-brand-300 hover:underline font-mono">
+                    {app.collection_id}
+                  </a>
+                ) : (
+                  <span class="text-gray-300 font-mono">{app.collection_name || app.collection_id || '—'}</span>
+                )}
               </div>
               <div>
                 <div class="text-gray-500">Stage &amp; Weight</div>
@@ -205,9 +220,12 @@ const renderedAppearances = appearances.map((app: any) => {
                         {app.kwargKeys.map((k: string) => (
                           <th class="text-right py-2.5 px-3 text-gray-400 font-medium whitespace-nowrap">{k}</th>
                         ))}
-                        <th class="text-right py-2.5 px-3 text-gray-400 font-medium whitespace-nowrap sol-col-header"
-                            set:html={`T<sub>SOL</sub>(${hwShort[defaultHw] || defaultHw})`} />
-                        <th class="text-right py-2.5 px-3 text-gray-400 font-medium whitespace-nowrap" set:html={"T<sub>Prod</sub>"} />
+                        <th class="text-right py-2.5 px-3 text-gray-400 font-medium whitespace-nowrap sol-col-header">
+                          T<sub>SOL</sub>(<span class="sol-hw-label">{hwShort[defaultHw] || defaultHw}</span>)
+                        </th>
+                        <th class="text-right py-2.5 px-3 text-gray-400 font-medium whitespace-nowrap">
+                          T<sub>Prod</sub>
+                        </th>
                         <th class="text-right py-2.5 px-3 text-gray-400 font-medium whitespace-nowrap">S</th>
                       </tr>
                     </thead>
@@ -215,18 +233,19 @@ const renderedAppearances = appearances.map((app: any) => {
                       {app.shapeIds.map((sid: string) => {
                         const row = app.details[sid];
                         const prodMap = row?.prod_us || {};
-                        const prodUs = prodMap[app.hardware_profile_id] ?? prodMap[defaultHw] ?? Object.values(prodMap)[0] ?? null;
-                        const solUs = row?.SOL_time_ms?.[defaultHw];
+                        const prodUs = prodMap[defaultHw] ?? null;
+                        const solUs = row?.SOL_time_ms?.[defaultHw] ?? null;
                         return (
                           <tr class="border-b border-gray-800/30 hover:bg-gray-800/20 transition-colors"
-                              data-sols={JSON.stringify(hwList.map((hw: string) => row?.SOL_time_ms?.[hw] ?? null))}>
+                              data-sols={JSON.stringify(hwList.map((hw: string) => row?.SOL_time_ms?.[hw] ?? null))}
+                              data-prods={JSON.stringify(hwList.map((hw: string) => prodMap[hw] ?? null))}>
                             <td class="py-2 px-3 text-gray-500">{sid}</td>
                             {app.kwargKeys.map((k: string) => (
                               <td class="py-2 px-3 text-right text-gray-300 whitespace-nowrap">{fmtVal(row?.input_kwargs?.[k])}</td>
                             ))}
                             <td class="py-2 px-3 text-right text-gray-300 whitespace-nowrap sol-cell">{fmtTime(solUs)}</td>
-                            <td class={`py-2 px-3 text-right whitespace-nowrap ${prodUs != null ? 'text-brand-300' : 'text-gray-600'}`}>{fmtTime(prodUs as number | null)}</td>
-                            <td class="py-2 px-3 text-right whitespace-nowrap text-gray-300">{fmtS(solUs, prodUs as number | null)}</td>
+                            <td class={`py-2 px-3 text-right whitespace-nowrap prod-cell ${prodUs != null ? 'text-brand-300' : 'text-gray-600'}`}>{fmtTime(prodUs as number | null)}</td>
+                            <td class="py-2 px-3 text-right whitespace-nowrap text-gray-300 s-cell">{fmtS(solUs, prodUs as number | null)}</td>
                           </tr>
                         );
                       })}
@@ -288,7 +307,16 @@ const renderedAppearances = appearances.map((app: any) => {
   }
 </style>
 
-<script define:vars={{ hwLabels }}>
+<script>
+  function safeJsonParse<T>(raw: string | undefined, fallback: T): T {
+    if (!raw) return fallback;
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return fallback;
+    }
+  }
+
   const colButtons = document.querySelectorAll('.col-tab-btn');
   const colPanels = document.querySelectorAll('.col-panel');
 
@@ -310,22 +338,47 @@ const renderedAppearances = appearances.map((app: any) => {
     });
   });
 
-  const select = document.getElementById('shape-hw-select');
-  function fmtUs(us) {
-    if (us == null) return '—';
+  const select = document.getElementById('shape-hw-select') as HTMLSelectElement | null;
+  function fmtUs(us: number | null | undefined): string {
+    if (us == null || typeof us !== 'number' || !Number.isFinite(us)) return '—';
     return us >= 1000 ? (us / 1000).toFixed(2) + ' ms' : us.toFixed(2) + ' us';
+  }
+  function fmtRatio(sol: number | null | undefined, prod: number | null | undefined): string {
+    if (
+      sol == null ||
+      prod == null ||
+      typeof sol !== 'number' ||
+      typeof prod !== 'number' ||
+      prod <= 0
+    ) {
+      return '—';
+    }
+    return ((sol / prod) * 100).toFixed(1) + '%';
   }
   if (select) {
     select.addEventListener('change', () => {
-      const idx = parseInt(select.value);
-      const label = hwLabels[idx];
-      document.querySelectorAll('.sol-col-header').forEach((header) => {
-        header.innerHTML = `T<sub>SOL</sub>(${label})`;
+      const idx = Number.parseInt(select.value, 10);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= select.options.length) return;
+      const label = select.options[idx]?.textContent?.trim() ?? '';
+      document.querySelectorAll('.sol-hw-label').forEach((el) => {
+        el.textContent = label;
       });
       document.querySelectorAll('.shape-table tbody tr').forEach((row) => {
-        const sols = JSON.parse(row.dataset.sols || '[]');
-        const cell = row.querySelector('.sol-cell');
-        if (cell) cell.textContent = fmtUs(sols[idx]);
+        const tr = row as HTMLElement;
+        const sols = safeJsonParse<(number | null)[]>(tr.dataset.sols, []);
+        const prods = safeJsonParse<(number | null)[]>(tr.dataset.prods, []);
+        const solVal = sols[idx] ?? null;
+        const prodVal = prods[idx] ?? null;
+        const solCell = tr.querySelector('.sol-cell');
+        if (solCell) solCell.textContent = fmtUs(solVal);
+        const prodCell = tr.querySelector('.prod-cell');
+        if (prodCell) {
+          prodCell.textContent = fmtUs(prodVal);
+          prodCell.classList.toggle('text-brand-300', prodVal != null);
+          prodCell.classList.toggle('text-gray-600', prodVal == null);
+        }
+        const sCell = tr.querySelector('.s-cell');
+        if (sCell) sCell.textContent = fmtRatio(solVal, prodVal);
       });
     });
   }

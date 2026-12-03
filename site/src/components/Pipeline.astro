@@ -44,37 +44,25 @@
     </div>
 
     <!-- ── Roofline scoring ── -->
-    <h2 class="section-heading">
-      <span >Roofline Scoring Methodology</span>
-      Roofline Scoring
-    </h2>
+    <h2 class="section-heading">Roofline Scoring Methodology</h2>
 
     <p lang="en" class="text-gray-400 mb-6">
       The roofline model expresses achievable performance as the minimum of compute-bound and memory-bandwidth-bound ceilings, parameterized by arithmetic intensity. Hardware peaks are calibrated per accelerator; per-problem semantic FLOPs and bytes are derived from the reference implementation. The per-accelerator roofline time T_roofline is stored in <code class="text-brand-400">roofline.json</code> and serves as the denominator in the scoring formula.
     </p>
     <div class="grid md:grid-cols-2 gap-6 mb-12">
       <div class="card">
-        <h3 class="subsection-heading">
-          <span >Per-Kernel Score</span>
-          Single-Kernel Score
-        </h3>
+        <h3 class="subsection-heading">Per-Kernel Score</h3>
         <div class="space-y-3 font-mono text-sm">
           <div class="p-3 rounded-lg bg-gray-800/50">
             <div class="text-gray-500 text-xs mb-1">Roofline bound</div>
             <code class="text-brand-300">T_roofline = max(W/P_peak, Q/B_peak)</code>
           </div>
           <div class="p-3 rounded-lg bg-gray-800/50">
-            <div class="text-gray-500 text-xs mb-1">
-              <span >Per-kernel achievement</span>
-              Per-kernel Achievement
-            </div>
+            <div class="text-gray-500 text-xs mb-1">Per-kernel Achievement</div>
             <code class="text-brand-300">S = T_roofline / T_candidate</code>
           </div>
           <div class="p-3 rounded-lg bg-gray-800/50">
-            <div class="text-gray-500 text-xs mb-1">
-              <span >Importance-weighted aggregate</span>
-              Importance-Weighted Aggregate
-            </div>
+            <div class="text-gray-500 text-xs mb-1">Importance-Weighted Aggregate</div>
             <code class="text-brand-300">S_agg = &Sigma; w_i &middot; S_i</code>
           </div>
         </div>

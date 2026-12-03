@@ -29,8 +29,9 @@ data/
 
 ## 2. Naming & Identity Rules
 
-- **`operator_id`**: Must match `^[a-z][a-z0-9_]*$`, lower-snake-case. Encode semantic distinctions (such as primary precision or fused variant) in the ID when `reference.py` differs (e.g., `rms_norm_bf16`, `silu_and_mul_bf16`). Every operator in `data/operators/` must be referenced by at least one collection appearance (no unused orphans).
-- **`collection_id`**: Must match `^[a-z0-9][a-z0-9_-]*$`. Recommended convention: `<model>_<hardware>_<precision>_<parallelism>_<stage>` (e.g., `qwen3_235b_h20_fp8_tp8_prefill`).
+- **`operator_id`**: Must match `^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$` (lower-snake-case, no leading digits or consecutive underscores). Encode semantic distinctions (such as primary precision or fused variant) in the ID when `reference.py` differs (e.g., `rms_norm_bf16`, `silu_and_mul_bf16`). Every operator in `data/operators/` must be referenced by at least one collection appearance (no unused orphans).
+- **`collection_id`**: Must match `^[a-z0-9]+(?:_[a-z0-9]+)+$` (underscore-separated segments, at least two segments; legacy `collection-<12-hex>` directory names are rejected in favor of descriptive IDs). Recommended convention: `<model>_<hardware>_<precision>_<parallelism>_<stage>` (e.g., `demo_llm_h20_bf16_tp2_prefill`).
+- **`shape_id`**: Keys in `shape_cases.json`, `metadata.json -> cases`, and `roofline.json -> shapes` must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`.
 - **Canonical content ID**: `atrex_bench.dataset.collection_content_id(manifest)` computes a deterministic `collection-<12-hex>` content hash from canonical JSON (`canonical_json` / `canonical_sha256`) of a `collection.json` manifest.
 
 ## 3. File Contracts
@@ -42,50 +43,63 @@ data/
 
 ### 3.2 `input.py` (Agent-Visible)
 - Lives in `collections/<cid>/operators/<op>/input.py`; if absent there, the resolver automatically falls back to `data/operators/<op>/input.py`.
-- Must define `def _make_inputs(**input_kwargs) -> dict[str, Tensor]` whose returned keys match `Model.forward` parameter names.
+- Must define `def _make_inputs(**input_kwargs) -> dict[str, Tensor]` whose returned keys satisfy `Model.forward`'s required parameters and remain a subset of `Model.forward`'s parameters (unless `forward` accepts `**kwargs`).
 - Must not hardcode global RNG seeds; the evaluator seeds deterministically via `sha256(stage|shape_id|case_index)`.
 
 ### 3.3 `shape_range.json` (Agent-Visible — Schema: [`schemas/shape_range.schema.json`](../schemas/shape_range.schema.json))
-Declares the legal input domain that a generated kernel must handle:
-- `schema_version`: `"2.0"`
-- `init_kwargs`: mapping of parameter name → value spec
-- `input_kwargs`: mapping of parameter name → value spec
-- Each value spec is one of:
-  - Fixed scalar (`int`, `float`, `bool`, `str`, `null`)
-  - Discrete set: `{"values": [...]}`
-  - Numeric range: `{"min": ..., "max": ..., "step": ...}` (optional `"step"` / `"divisible_by"`)
-  - Sequence spec: `{"type": "list", "length": ..., "element": ...}`
-- `cross_field_invariants`: optional list of Python boolean expressions evaluated over merged `init_kwargs` + `input_kwargs` using a restricted safe AST evaluator (comparisons, boolean ops, arithmetic `+ - * // %`, `min`/`max`/`abs`/`len`/`sum`/`all`/`any`, attribute/indexing prohibited; arbitrary calls and imports are rejected).
+Declares the reachable input domain that a generated kernel must handle (no top-level `schema_version` field; `additionalProperties: false`):
+- `init_kwargs`: `null` or mapping of parameter name → `value_spec`
+- `input_kwargs`: mapping of parameter name → `value_spec`
+- `cross_field_invariants` (required): list of Python boolean expression strings (may be `[]`) evaluated over merged `init_kwargs` + `input_kwargs`
+- Each `value_spec` is one of:
+  - Fixed JSON literal (`null`, `boolean`, `number`, `string`, or fixed `array`)
+  - Union spec: `{"one_of": [<value_spec>, ...]}`
+  - Typed domain spec (`"type"` required; `additionalProperties: false`):
+    - `"type"`: `"null" | "integer" | "number" | "boolean" | "string" | "array" | "object"`
+    - Numeric bounds (for `"integer"` / `"number"`): optional `"min"`, `"max"`
+    - Discrete set: optional `"values"` (non-empty array)
+    - Array/string constraints: optional `"length"` (exact `int` or `{"min": ..., "max": ...}`), `"min_length"`, `"max_length"`, `"items"` (`value_spec`), `"positions"` (list of per-index `value_spec`)
+    - Object constraints: optional `"properties"` (`{key: value_spec}`), `"required"` (list of required key strings)
+  - Nested mapping spec: plain object without `"type"` or `"one_of"` keys whose values are `value_spec`
+- `cross_field_invariants` are evaluated by a bounded recursive AST evaluator (max length 512 chars, max 128 AST nodes, max depth 16, max collection size 10,000) supporting boolean ops (`and`, `or`, `not`), comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `not in`), numeric-only arithmetic (`+`, `-`, `*`, `//`, `%`, unary `-`), constant/negative indexing (`dims[-1]`), and built-ins `len`, `max`, `min`, `sum`, `set`, `sorted`. Arbitrary calls, attribute access, sequence multiplication, string formatting, and imports are rejected.
 
 ### 3.4 `shape_cases.json` (Hidden from Generation Agents — Schema: [`schemas/shape_cases.schema.json`](../schemas/shape_cases.schema.json))
-- Top-level JSON object keyed by shape ID strings (`"0"`, `"1"`, ...).
-- Each entry has `init_kwargs` (`dict | null`) and `input_kwargs` (`dict`).
+- Top-level JSON object keyed by `shape_id` strings (`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`, e.g., `"0"`, `"1"`).
+- Each entry has `additionalProperties: false` and requires `init_kwargs` (`dict | null`) and `input_kwargs` (`dict`).
 - Every case must satisfy `shape_range.json` (domain bounds and `cross_field_invariants`) and be unique across the file.
 - **Anti-leak**: Never staged into generation workspaces and always deleted by `scripts/cleanup_for_generation.py`.
 
 ### 3.5 `collection.json` (Hidden — Schema: [`schemas/collection.schema.json`](../schemas/collection.schema.json))
-Records the production deployment context:
-- `schema_version`: `"2.0"`
-- `collection_id`: must match directory name
-- `display_name`, `description`
-- `stage`: `"prefill" | "decode" | "mixed" | "training"`
-- `hardware_profile_id`: must match a profile under `configs/hardware/*.yaml`
-- `model`: `{family, name, variant?, quantization?}`
-- `parallelism`: `{tp, pp?, ep?, dp?, cp?}`
-- `serving_mode`: e.g. `"online_serving"`, `"pd_disaggregated"`, `"offline_batch"`
-- `runtime`: `{engine, engine_version?, framework?, ...}`
-- `traffic` & `coverage`: workload summary and `captured_kernel_time_ratio`
+Records the production deployment context (`additionalProperties: false`):
+- `schema_version`: `"atrex.collection.v2"`
+- `stage`: `"prefill" | "decode" | "hybrid"`
+- `coverage`: `{scope, excluded_families}` (`scope`: non-empty string; `excluded_families`: list of strings)
+- `traffic`: `{kind, request_concurrency, request_input_tokens?, request_output_tokens?, cache_state?}`
+- `deployment`:
+  - `hardware_profile_id`: must match a profile under `configs/hardware/*.yaml`
+  - `accelerator_count`: positive integer
+  - `serving_mode`: non-empty string (e.g., `"disaggregated_prefill"`, `"disaggregated_decode"`, `"online_serving"`)
+  - `parallelism`: `{tp, dp, ep}` (each positive integer)
+  - `model`: `{id, revision, runtime_dtype, weight_quantization}`
+  - `runtime`: `{framework, version, commit?}`
+  - `engine`: engine configuration object (e.g., `max_num_batched_tokens`, `max_num_seqs`)
+- `source`: `{kind, manifest_sha256?, shape_observation?, deployment_snapshot?}`
+- `quality` (optional): collection-level quality/audit metadata object
 
 ### 3.6 `metadata.json` (Hidden — Schema: [`schemas/metadata.schema.json`](../schemas/metadata.schema.json))
-- `schema_version`: `"2.0"`
-- `operator_id`, `display_name`, `description`, `operator_family`, `weight` (0–1)
-- `origin` / `code`: **sanitized** upstream engine entrypoint (e.g., `engine: "vllm"`, `entrypoint: "vllm.model_executor.layers.layernorm.RMSNorm.forward_cuda"`). Private git URLs, internal clusters, IPs, and filesystem paths are rejected by the validator.
-- `cases`: keyed by the exact same shape IDs as `shape_cases.json`, holding `dtype_compute`, optional `description`, and `production_performance` (`performance_us`, optional `hardware_key` or SKU-keyed map).
-- `benchmark_contract` (optional): `correctness_tolerances`, `correctness_min_cases`, `mutates_inputs`, `scratch_inputs`, `input_device_policy`, `output_mask_method`.
+Evaluation-only metadata for an operator appearance (`additionalProperties: false`):
+- `schema_version`: `"atrex.collection_operator_metadata.v2"` (or `"atrex.collection_operator_metadata.v3"`)
+- Required top-level fields: `display_name`, `description`, `operator_family`, `tags` (`list[str]`), `benchmark_contract`, `validation`, `cases`
+- Optional top-level fields: `dtype`, `input_dtypes`, `output_dtypes`, `origin`, `scoring`, `workload_provenance`, `real_input_receipt`, `real_inputs`, `data_quality`, `code`, `roofline_cost_model`, `roofline_cost_model_evidence`
+- `origin` (optional, `additionalProperties: false`): **sanitized** upstream engine entrypoint (`{framework?, module?, symbol?, version?, notes?}`). Private git URLs, internal clusters, private IPs, and filesystem paths are rejected by the validator.
+- `benchmark_contract` (required, `additionalProperties: false`): requires `mutates_inputs` (`list[str]`) and `defined_outputs` (`object`); optional `scratch_inputs`, `output_mask_method`, `input_device_policy` (`"move" | "preserve"`), `correctness_tolerances`, `correctness_min_cases`.
+- `validation` (required, `additionalProperties: false`): `{status, correctness_scope, evidence}`.
+- `scoring` (optional): collection scoring parameters including `operator_weight` (operator GPU time share in `[0, 1]`).
+- `cases` (required): keyed by the exact same `shape_id`s as `shape_cases.json`, holding `dtype_compute`, optional `current_case_sha256`, `description`, `frequency_weight`, `production_performance` (either `{<hardware_key>: {performance_us, ...}}` or flat `{performance_us, ...}` using the collection's `deployment.hardware_profile_id`), optional `input_artifact` (`{url, sha256, size_bytes, tensor_keys}` with public `https://` URL), and optional `roofline_init_kwargs` / `roofline_input_kwargs`.
 
 ### 3.7 `roofline.json` (Hidden — Schema: [`schemas/roofline.schema.json`](../schemas/roofline.schema.json))
-- `shapes`: keyed by the exact same shape IDs as `shape_cases.json`.
-- Each shape records `semantic_W_flops`, `semantic_Q_read_bytes`, `semantic_Q_write_bytes`, `SOL_time_ms` (map of hardware name → ms), and optional `bottleneck` (`"compute" | "memory" | "balanced" | "communication" | "no_compute"`).
+- `shapes`: keyed by the exact same `shape_id`s as `shape_cases.json`.
+- Each shape records `semantic_W_flops` (`{dtype: flops}` or `null`), `semantic_Q_read_bytes` (`>= 0` or `null`), `semantic_Q_write_bytes` (`>= 0` or `null`), optional `SOL_time_ms` (map of hardware name → non-negative ms or `null`), and optional `bottleneck` (`"compute" | "memory" | "balanced" | "communication" | "no_compute"` or `null`).
 
 ### 3.8 Optional `solution.py` & Excluded `dag/`
 - **`solution.py`**: Optional in V2 and **omitted by default** in open-source datasets. Public benchmarks describe the production engine entrypoint in `metadata.json` (`origin`) and record baseline latencies in `cases[id].production_performance`. If a dataset contributor includes `solution.py`, it must define `class Model` and stays hidden from generation agents.
@@ -96,23 +110,26 @@ Records the production deployment context:
 Run the validator on any dataset directory:
 
 ```bash
-python scripts/validate_dataset.py --data-dir data
+# Validate a populated V2 dataset (non-empty)
+python scripts/validate_dataset.py --data-dir tests/fixtures/v2_dataset
+# or validate an empty V2 skeleton (architecture-only repo)
+python scripts/validate_dataset.py --data-dir data --allow-empty
 # or installed CLI entrypoint:
 atrex-validate-dataset --data-dir tests/fixtures/v2_dataset
 ```
 
 Checks performed:
-1. Directory structure and ID regexes (`operator_id`, `collection_id`).
+1. Directory structure (rejecting stray files under `operators/`, `collections/`, or `collections/<cid>/operators/`) and ID regexes (`operator_id`, `collection_id`, `shape_id`).
 2. Required files, shared `reference.py` / `input.py` resolution, and zero unused shared operators.
 3. Strict schema conformance for `collection.json`, `shape_range.json`, `shape_cases.json`, `metadata.json`, and `roofline.json`.
 4. Exact shape ID alignment across `shape_cases.json`, `metadata.json.cases`, and `roofline.json.shapes`, plus duplicate case rejection.
-5. Every `shape_cases.json` entry satisfies `shape_range.json` ranges/sets and `cross_field_invariants`.
+5. Every `shape_cases.json` entry satisfies `shape_range.json` ranges/sets and bounded AST `cross_field_invariants`.
 6. AST contract checks on `reference.py` (`class Model`, `forward` signature), `input.py` (`_make_inputs`), `benchmark_contract.mutates_inputs`, and optional `solution.py`.
-7. Hardware profile existence check (`configs/hardware/*.yaml`) and private path/URL leak rejection (while permitting public `https://` artifact links).
+7. Hardware profile existence check (`configs/hardware/*.yaml`, failing explicitly if `hardware_dir` is missing) and private path/IP/URL leak rejection across `collection.json`, `metadata.json`, `shape_cases.json`, and `shape_range.json` (while permitting public `https://` URLs in `metadata.json -> cases[*].input_artifact.url`).
 
 ## 5. Archiving Legacy V1 (`v0.1.0`)
 
-Before merging the V2 refactor onto `alibaba/atrex-bench` `main`, create an immutable Git tag and GitHub Release at the final V1 commit (`1fa1f0d`, whose package version is `0.1.0`):
+The final V1 flat-layout commit (`1fa1f0d`, whose package version is `0.1.0`) is preserved read-only as an immutable Git tag and GitHub Release (`v0.1.0`) on `alibaba/atrex-bench`:
 
 ```bash
 git tag -a v0.1.0 1fa1f0d -m "Atrex-Bench v0.1.0 (Legacy V1 30-operator flat layout archive)"

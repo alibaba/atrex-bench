@@ -257,9 +257,28 @@ def test_validator_rejects_private_leak_but_allows_public_https_url(tmp_path: Pa
     md_path.write_text(json.dumps(md), encoding="utf-8")
     validate_dataset(root, hardware_dir=HARDWARE_DIR)
 
-    # Internal OSS/corporate path must be rejected
-    md["origin"]["entrypoint"] = "oss://internal-bucket/private/kernel.py"
+    # Internal OSS/corporate path must be rejected (in a valid schema field like origin.notes)
+    md["origin"]["notes"] = "oss://internal-bucket/private/kernel.py"
     md_path.write_text(json.dumps(md), encoding="utf-8")
+    with pytest.raises(ValidationError, match="release_path_leak"):
+        validate_dataset(root, hardware_dir=HARDWARE_DIR)
+
+    # Corporate domain inside input_artifact.url must also be rejected
+    md["origin"].pop("notes")
+    md["cases"]["0"]["input_artifact"]["url"] = "https://gitlab.alibaba-inc.com/team/case0.pt"
+    md_path.write_text(json.dumps(md), encoding="utf-8")
+    with pytest.raises(ValidationError, match="release_path_leak"):
+        validate_dataset(root, hardware_dir=HARDWARE_DIR)
+
+    # Private path inside shape_cases.json must also be rejected
+    md["cases"]["0"]["input_artifact"]["url"] = "https://huggingface.co/datasets/example/case0.pt"
+    md_path.write_text(json.dumps(md), encoding="utf-8")
+    cases_path = (
+        root / "collections/demo_llm_h20_bf16_tp2_prefill/operators/rms_norm_bf16/shape_cases.json"
+    )
+    cases = json.loads(cases_path.read_text(encoding="utf-8"))
+    cases["0"]["input_kwargs"]["leak"] = "/Users/alice/private/trace.json"
+    cases_path.write_text(json.dumps(cases), encoding="utf-8")
     with pytest.raises(ValidationError, match="release_path_leak"):
         validate_dataset(root, hardware_dir=HARDWARE_DIR)
 
@@ -279,9 +298,9 @@ def test_validator_rejects_unused_operator_and_unknown_hardware(tmp_path: Path) 
 
     col_path = root / "collections/demo_llm_h20_bf16_tp2_prefill/collection.json"
     col = json.loads(col_path.read_text(encoding="utf-8"))
-    col["hardware_profile_id"] = "NONEXISTENT_GPU_9000"
+    col["deployment"]["hardware_profile_id"] = "NONEXISTENT_GPU_9000"
     col_path.write_text(json.dumps(col), encoding="utf-8")
-    with pytest.raises(ValidationError, match="hardware_profile_id"):
+    with pytest.raises(ValidationError, match="unknown_hardware_profile"):
         validate_dataset(root, hardware_dir=HARDWARE_DIR)
 
 
@@ -557,8 +576,13 @@ def test_v2_cli_scripts_validate_roofline_static_check_and_site_extract(tmp_path
         check=True,
     )
 
-    # site/scripts/extract-data.py on V2 fixture (pure stdlib check!)
-    extract_env = {**os.environ, "DATA_DIR": str(V2_FIXTURE)}
+    # site/scripts/extract-data.py on V2 fixture (pure stdlib check, isolated OUTPUT_PATH!)
+    extracted_path = tmp_path / "operators.json"
+    extract_env = {
+        **os.environ,
+        "DATA_DIR": str(V2_FIXTURE),
+        "OUTPUT_PATH": str(extracted_path),
+    }
     subprocess.run(
         [sys.executable, str(REPO_ROOT / "site/scripts/extract-data.py")],
         env=extract_env,
@@ -566,19 +590,325 @@ def test_v2_cli_scripts_validate_roofline_static_check_and_site_extract(tmp_path
         text=True,
         check=True,
     )
-    extracted = json.loads((REPO_ROOT / "site/src/data/operators.json").read_text(encoding="utf-8"))
+    extracted = json.loads(extracted_path.read_text(encoding="utf-8"))
     assert extracted["schema_version"] == "v2"
     assert extracted["stats"]["collections"] == 2
     assert extracted["stats"]["operators"] == 2
     assert extracted["stats"]["appearances"] == 3
     assert extracted["stats"]["shapes"] == 5
 
-    # Restore site/src/data/operators.json to empty data/
-    restore_env = {k: v for k, v in os.environ.items() if k != "DATA_DIR"}
-    subprocess.run(
-        [sys.executable, str(REPO_ROOT / "site/scripts/extract-data.py")],
-        env=restore_env,
+    # Verify nested V2 collection & operator fields are extracted accurately (not empty/zero)
+    prefill_col = next(
+        c for c in extracted["collections"] if c["id"] == "demo_llm_h20_bf16_tp2_prefill"
+    )
+    assert prefill_col["hardware_profile_id"] == "H20"
+    assert prefill_col["accelerator_count"] == 2
+    assert prefill_col["serving_mode"] == "disaggregated_prefill"
+    assert prefill_col["model"]["id"] == "Demo-LLM-7B"
+    assert prefill_col["model"]["name"] == "Demo-LLM-7B"
+    assert prefill_col["runtime"]["framework"] == "vLLM"
+    assert prefill_col["runtime"]["engine"] == "vLLM"
+    assert prefill_col["parallelism"] == {"tp": 2, "dp": 1, "ep": 1}
+    rms_entry = next(
+        op for op in prefill_col["operators"] if op["operator_id"] == "rms_norm_bf16"
+    )
+    assert rms_entry["weight"] == pytest.approx(0.45)
+    assert rms_entry["median_sol_us"] is not None and rms_entry["median_sol_us"] > 0
+    assert rms_entry["median_tprod_us"] == pytest.approx(18.0)
+
+
+# ---------------------------------------------------------------------------
+# 6. PR-review security, validator, evaluator, and Ray Data regressions
+# ---------------------------------------------------------------------------
+
+
+def test_v2_generate_kernel_prompt_hides_host_paths_and_rejects_symlinks(
+    monkeypatch, tmp_path: Path
+) -> None:
+    root = _copy_v2_fixture(tmp_path / "data")
+    appearance_dir = (
+        root / "collections" / "demo_llm_h20_bf16_tp2_prefill" / "operators" / "rms_norm_bf16"
+    )
+    template = REPO_ROOT / "prompt" / "triton" / "generate_kernel.md"
+    out_path = tmp_path / "generated_kernel.py"
+    captured_prompts: list[str] = []
+
+    def fake_run(prompt, cli, model, access=None, *, trace_path, **_kwargs):
+        assert access is not None
+        captured_prompts.append(prompt)
+        trace_path.parent.mkdir(parents=True, exist_ok=True)
+        trace_path.write_text("", encoding="utf-8")
+        (access.workspace_root / "generated_kernel.py").write_text("# kernel\n", encoding="utf-8")
+        return GenerationRun(
+            cli=cli,
+            model=model,
+            command=[cli],
+            returncode=0,
+            output="",
+            stderr="",
+            trace="",
+            trace_format="jsonl",
+        )
+
+    monkeypatch.setattr("atrex_bench.generate.run_generator_cli", fake_run)
+    generate_kernel(template, appearance_dir, out_path, cli="codex", model="test-model")
+    assert len(captured_prompts) == 1
+    assert "input/reference.py" in captured_prompts[0]
+    assert str(root) not in captured_prompts[0]
+    assert str(appearance_dir) not in captured_prompts[0]
+
+    # Symlinked shape_range.json or reference.py must be rejected during staging
+    outside = tmp_path / "outside.json"
+    outside.write_text('{"init_kwargs": null, "input_kwargs": {}, "cross_field_invariants": []}')
+    sr_path = appearance_dir / "shape_range.json"
+    sr_path.unlink()
+    sr_path.symlink_to(outside)
+    with pytest.raises(ValueError, match="(?i)symlink"):
+        with stage_generation_access(template, appearance_dir):
+            pass
+
+
+def test_resolver_rejects_symlinks_and_prefers_per_shape_dtype(tmp_path: Path) -> None:
+    # Per-case dtype_compute takes precedence over top-level metadata dtype
+    md = {
+        "dtype": "fp16",
+        "cases": {
+            "0": {"dtype_compute": "bf16"},
+            "1": {"dtype_compute": "fp8_e4m3"},
+        },
+    }
+    assert resolve_metadata_dtype(md, shape_id="0") == "bf16"
+    assert resolve_metadata_dtype(md, shape_id="1") == "fp8_e4m3"
+    assert resolve_metadata_dtype(md, shape_id="missing") == "fp16"
+
+    root = _copy_v2_fixture(tmp_path / "data")
+    outside = tmp_path / "outside_ref.py"
+    outside.write_text("import torch\nclass Model(torch.nn.Module):\n    pass\n", encoding="utf-8")
+    ref_path = root / "operators/rms_norm_bf16/reference.py"
+    ref_path.unlink()
+    ref_path.symlink_to(outside)
+    with pytest.raises(ValueError, match="(?i)symlink"):
+        resolve_reference_bundle(
+            collection="demo_llm_h20_bf16_tp2_prefill",
+            operator="rms_norm_bf16",
+            data_dir=root,
+            require_files=True,
+        )
+
+
+def test_validator_invariant_dos_protection_and_negative_subscript(tmp_path: Path) -> None:
+    root = _copy_v2_fixture(tmp_path / "data")
+    range_path = (
+        root / "collections/demo_llm_h20_bf16_tp2_prefill/operators/rms_norm_bf16/shape_range.json"
+    )
+    sr = json.loads(range_path.read_text(encoding="utf-8"))
+
+    # Sequence multiplication and %-formatting DoS payloads must be rejected
+    for malicious in (
+        "[0] * 1000000000 == []",
+        "'%100000000s' % 'a' == ''",
+        "1 == 1" + " and 1 == 1" * 100,
+    ):
+        sr["cross_field_invariants"] = [malicious]
+        range_path.write_text(json.dumps(sr), encoding="utf-8")
+        with pytest.raises(ValidationError, match="invalid_shape_invariant"):
+            validate_dataset(root, hardware_dir=HARDWARE_DIR)
+
+    # Negative constant subscript must be supported by the bounded AST evaluator
+    sr["cross_field_invariants"] = ["[num_tokens, hidden_size][-1] == 128"]
+    range_path.write_text(json.dumps(sr), encoding="utf-8")
+    validate_dataset(root, hardware_dir=HARDWARE_DIR)
+
+
+def test_validator_domain_strictness_roofline_and_stray_files(tmp_path: Path) -> None:
+    # 1. Kwarg literally named "type" in shape_range.json must work cleanly
+    root = _copy_v2_fixture(tmp_path / "data")
+    op_dir = root / "collections/demo_llm_h20_bf16_tp2_prefill/operators/rms_norm_bf16"
+    sr_path = op_dir / "shape_range.json"
+    cases_path = op_dir / "shape_cases.json"
+    sr = json.loads(sr_path.read_text(encoding="utf-8"))
+    cases = json.loads(cases_path.read_text(encoding="utf-8"))
+    sr["input_kwargs"]["type"] = {"type": "string", "values": ["fast"]}
+    for case in cases.values():
+        case["input_kwargs"]["type"] = "fast"
+    sr_path.write_text(json.dumps(sr), encoding="utf-8")
+    cases_path.write_text(json.dumps(cases), encoding="utf-8")
+    input_path = op_dir / "input.py"
+    input_src = input_path.read_text(encoding="utf-8")
+    input_path.write_text(
+        input_src.replace(
+            "def _make_inputs(num_tokens: int, hidden_size: int)",
+            "def _make_inputs(num_tokens: int, hidden_size: int, type: str = 'fast')",
+        ),
+        encoding="utf-8",
+    )
+    # Also update current_case_sha256 in metadata.json so hash stays valid (or remove optional hash)
+    md_path = op_dir / "metadata.json"
+    md = json.loads(md_path.read_text(encoding="utf-8"))
+    for case_md in md["cases"].values():
+        case_md.pop("current_case_sha256", None)
+    md_path.write_text(json.dumps(md), encoding="utf-8")
+    validate_dataset(root, hardware_dir=HARDWARE_DIR)
+
+    # 2. bool must NOT satisfy integer spec
+    cases["0"]["input_kwargs"]["num_tokens"] = True
+    cases_path.write_text(json.dumps(cases), encoding="utf-8")
+    with pytest.raises(ValidationError, match="shape_outside_range"):
+        validate_dataset(root, hardware_dir=HARDWARE_DIR)
+
+    # 3. Unknown key inside typed domain spec must raise ValidationError (not TypeError)
+    root2 = _copy_v2_fixture(tmp_path / "data2")
+    sr2_path = (
+        root2 / "collections/demo_llm_h20_bf16_tp2_prefill/operators/rms_norm_bf16/shape_range.json"
+    )
+    sr2 = json.loads(sr2_path.read_text(encoding="utf-8"))
+    sr2["input_kwargs"]["num_tokens"]["bogus_key"] = 42
+    sr2_path.write_text(json.dumps(sr2), encoding="utf-8")
+    with pytest.raises(ValidationError, match="invalid_shape_range"):
+        validate_dataset(root2, hardware_dir=HARDWARE_DIR)
+
+    # 4. Negative SOL_time_ms and bad bottleneck in roofline.json must fail
+    root3 = _copy_v2_fixture(tmp_path / "data3")
+    rf_path = (
+        root3 / "collections/demo_llm_h20_bf16_tp2_prefill/operators/rms_norm_bf16/roofline.json"
+    )
+    rf = json.loads(rf_path.read_text(encoding="utf-8"))
+    rf["shapes"]["0"]["SOL_time_ms"]["H20"] = -0.1
+    rf_path.write_text(json.dumps(rf), encoding="utf-8")
+    with pytest.raises(ValidationError, match="invalid_roofline"):
+        validate_dataset(root3, hardware_dir=HARDWARE_DIR)
+
+    rf["shapes"]["0"]["SOL_time_ms"]["H20"] = 2.112e-06
+    rf["shapes"]["0"]["bottleneck"] = "bogus"
+    rf_path.write_text(json.dumps(rf), encoding="utf-8")
+    with pytest.raises(ValidationError, match="invalid_roofline"):
+        validate_dataset(root3, hardware_dir=HARDWARE_DIR)
+
+    # 5. Stray file under operators/ and missing hardware_dir must fail explicitly
+    root4 = _copy_v2_fixture(tmp_path / "data4")
+    (root4 / "operators" / "stray.txt").write_text("stray", encoding="utf-8")
+    with pytest.raises(ValidationError, match="unexpected non-directory entries"):
+        validate_dataset(root4, hardware_dir=HARDWARE_DIR)
+    (root4 / "operators" / "stray.txt").unlink()
+    with pytest.raises(ValidationError, match="hardware_dir|hardware profile"):
+        validate_dataset(root4, hardware_dir=tmp_path / "no_such_hw_dir")
+
+
+def test_static_roofline_check_v2_flat_production_performance(tmp_path: Path) -> None:
+    root = _copy_v2_fixture(tmp_path / "data")
+    md_path = (
+        root / "collections/demo_llm_h20_bf16_tp2_prefill/operators/rms_norm_bf16/metadata.json"
+    )
+    md = json.loads(md_path.read_text(encoding="utf-8"))
+    # Flat production_performance without outer hardware key must resolve via
+    # collection.json -> deployment.hardware_profile_id == "H20".
+    md["cases"]["0"]["production_performance"] = {"performance_us": 12.5}
+    md_path.write_text(json.dumps(md), encoding="utf-8")
+
+    env = {**os.environ, "PYTHONPATH": f"{REPO_ROOT / 'src'}:{REPO_ROOT}"}
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts/static_roofline_check.py"),
+            "--data-root",
+            str(root),
+        ],
+        env=env,
         capture_output=True,
         text=True,
-        check=True,
     )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    # If flat T_Prod < T_SOL("H20") (0.002112 us), static check MUST flag H20 SOL > T_Prod!
+    md["cases"]["0"]["production_performance"] = {"performance_us": 0.0001}
+    md_path.write_text(json.dumps(md), encoding="utf-8")
+    proc_warn = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts/static_roofline_check.py"),
+            "--data-root",
+            str(root),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert "SOL_EXCEEDS_PRODUCTION" in proc_warn.stdout
+    assert "H20" in proc_warn.stdout
+
+
+def test_estimate_q_profiled_impl_inspects_candidate_not_reference(tmp_path: Path) -> None:
+    appearance = (
+        V2_FIXTURE / "collections" / "demo_llm_h20_bf16_tp2_prefill" / "operators" / "rms_norm_bf16"
+    )
+    candidate = tmp_path / "candidate.py"
+    candidate.write_text(
+        "import torch\n"
+        "import torch.nn as nn\n"
+        "class Model(nn.Module):\n"
+        "    def __init__(self, eps=1e-6):\n"
+        "        super().__init__()\n"
+        "        self.eps = eps\n"
+        "    def forward(self, x, weight):\n"
+        "        return x * weight\n",
+        encoding="utf-8",
+    )
+    ref_q = estimate(
+        mode="Q_profiled_impl",
+        module_path=appearance,
+        shape_id="0",
+        device="cpu",
+    )
+    cand_q = estimate(
+        mode="Q_profiled_impl",
+        module_path=candidate,
+        semantic_source_path=appearance,
+        shape_id="0",
+        device="cpu",
+    )
+    assert ref_q.passed and cand_q.passed
+    assert cand_q.value != ref_q.value
+
+
+def test_ray_data_worker_path_safety_and_driver_snapshot_allowlist(tmp_path: Path) -> None:
+    from atrex_bench.ray_data import _safe_bundle_relative_path
+
+    worker_root = tmp_path / "worker"
+    worker_root.mkdir()
+    assert _safe_bundle_relative_path(worker_root, "reference/a.py") == (
+        worker_root / "reference/a.py"
+    ).resolve()
+    for bad in ("../escape.py", "/etc/passwd", "a/../../escape.py", "bad\x00path"):
+        with pytest.raises(ValueError):
+            _safe_bundle_relative_path(worker_root, bad)
+
+    # Driver snapshot excludes solution.py and stray files, and rejects symlinks
+    root = _copy_v2_fixture(tmp_path / "data")
+    app = root / "collections/demo_llm_h20_bf16_tp2_prefill/operators/rms_norm_bf16"
+    (app / "solution.py").write_text("# secret solution\n", encoding="utf-8")
+    (app / "notes.txt").write_text("stray", encoding="utf-8")
+    candidate = root / "operators/rms_norm_bf16/reference.py"
+
+    snapshot = _snapshot_sources(
+        {
+            "collection": "demo_llm_h20_bf16_tp2_prefill",
+            "operator": "rms_norm_bf16",
+            "data_dir": str(root),
+            "input": str(candidate),
+        }
+    )
+    assert not any(k.endswith("solution.py") or k.endswith("notes.txt") for k in snapshot["files"])
+
+    outside = tmp_path / "outside_input.py"
+    outside.write_text("def _make_inputs(**kwargs): return {}\n", encoding="utf-8")
+    (app / "input.py").unlink()
+    (app / "input.py").symlink_to(outside)
+    with pytest.raises(ValueError, match="(?i)symlink"):
+        _snapshot_sources(
+            {
+                "collection": "demo_llm_h20_bf16_tp2_prefill",
+                "operator": "rms_norm_bf16",
+                "data_dir": str(root),
+                "input": str(candidate),
+            }
+        )

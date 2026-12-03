@@ -36,9 +36,19 @@ const parallelismSummary = ['tp', 'pp', 'ep', 'dp', 'cp']
   .filter((k) => typeof p[k] === 'number')
   .map((k) => `${k.toUpperCase()}=${p[k]}`)
   .join(', ') || '—';
-const coverageRatio = typeof col.coverage?.captured_kernel_time_ratio === 'number'
+const coverageLabel = typeof col.coverage?.captured_kernel_time_ratio === 'number'
   ? `${(col.coverage.captured_kernel_time_ratio * 100).toFixed(1)}%`
-  : '—';
+  : (col.coverage?.scope || '—');
+const modelName = col.model?.id || col.model?.name || '—';
+const modelSub = [
+  col.model?.runtime_dtype,
+  col.model?.weight_quantization || col.model?.quantization,
+  col.model?.family,
+].filter(Boolean).join(' · ');
+const runtimeLabel = [
+  col.runtime?.framework || col.runtime?.engine || '—',
+  col.runtime?.version || col.runtime?.engine_version || '',
+].filter(Boolean).join(' ');
 ---
 
 <Layout title={`${col.display_name} — Atrex-Bench`}>
@@ -64,10 +74,8 @@ const coverageRatio = typeof col.coverage?.captured_kernel_time_ratio === 'numbe
     <div class="grid sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-10">
       <div class="card">
         <div class="text-xs text-gray-500 mb-1">Model</div>
-        <div class="text-sm text-white font-mono">{col.model?.name || '—'}</div>
-        <div class="text-xs text-gray-400 mt-1">
-          {col.model?.family || ''} {col.model?.quantization ? `· ${col.model.quantization}` : ''}
-        </div>
+        <div class="text-sm text-white font-mono truncate" title={modelName}>{modelName}</div>
+        <div class="text-xs text-gray-400 mt-1">{modelSub || '—'}</div>
       </div>
       <div class="card">
         <div class="text-xs text-gray-500 mb-1">Hardware Profile</div>
@@ -77,13 +85,11 @@ const coverageRatio = typeof col.coverage?.captured_kernel_time_ratio === 'numbe
       <div class="card">
         <div class="text-xs text-gray-500 mb-1">Parallelism &amp; Runtime</div>
         <div class="text-sm text-white font-mono">{parallelismSummary}</div>
-        <div class="text-xs text-gray-400 mt-1">
-          {col.runtime?.engine || '—'} {col.runtime?.engine_version || ''}
-        </div>
+        <div class="text-xs text-gray-400 mt-1">{runtimeLabel}</div>
       </div>
       <div class="card">
         <div class="text-xs text-gray-500 mb-1">Workload Coverage</div>
-        <div class="text-sm text-white font-mono">{coverageRatio}</div>
+        <div class="text-sm text-white font-mono truncate" title={coverageLabel}>{coverageLabel}</div>
         <div class="text-xs text-gray-400 mt-1">
           {col.operator_count} operators · {col.shape_count} shapes
         </div>
@@ -134,7 +140,7 @@ const coverageRatio = typeof col.coverage?.captured_kernel_time_ratio === 'numbe
                   {fmtS(op.median_sol_us, op.median_tprod_us)}
                 </td>
                 <td class="py-2.5 px-3 text-right font-mono text-white">
-                  {(op.weight * 100).toFixed(1)}%
+                  {((op.weight || 0) * 100).toFixed(1)}%
                 </td>
               </tr>
             ))}
