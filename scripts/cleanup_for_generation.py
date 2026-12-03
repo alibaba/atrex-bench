@@ -128,9 +128,5 @@ def main() -> None:
     print(f"cleanup: kept {kept} agent-visible files, deleted {deleted} files + .git/")
 
 
-def parts_has_git(rel: Path) -> bool:
-    return ".git" in rel.parts
-
-
 if __name__ == "__main__":
     main()

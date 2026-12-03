@@ -294,8 +294,6 @@ def _reject_private_values(
     path: Path,
     field: str = "",
     *,
-    allow_input_artifact_url: bool = False,
-    _path_trail: tuple[str, ...] = (),
     _depth: int = 0,
 ) -> None:
     if _depth > _MAX_JSON_DEPTH:
@@ -307,15 +305,12 @@ def _reject_private_values(
                 key_str,
                 path,
                 field or key_str,
-                allow_input_artifact_url=False,
                 _depth=_depth + 1,
             )
             _reject_private_values(
                 child,
                 path,
                 key_str,
-                allow_input_artifact_url=allow_input_artifact_url,
-                _path_trail=(*_path_trail, key_str),
                 _depth=_depth + 1,
             )
     elif isinstance(value, list):
@@ -324,8 +319,6 @@ def _reject_private_values(
                 child,
                 path,
                 field,
-                allow_input_artifact_url=allow_input_artifact_url,
-                _path_trail=_path_trail,
                 _depth=_depth + 1,
             )
     elif isinstance(value, str):
@@ -1645,7 +1638,7 @@ def _validate_appearance(
 
     metadata_path = appearance / "metadata.json"
     metadata = _load_json_object(metadata_path)
-    _reject_private_values(metadata, metadata_path, allow_input_artifact_url=True)
+    _reject_private_values(metadata, metadata_path)
     _validate_metadata(metadata_path, metadata, cases, contract)
 
     return len(cases)

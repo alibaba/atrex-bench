@@ -411,7 +411,7 @@ def _extract_v2(
             raw_parallelism = deployment["parallelism"]
             serving_mode = str(deployment["serving_mode"])
             accelerator_count = deployment["accelerator_count"]
-            col_display_name = f"{norm_model['name']} ({stage})" if norm_model["name"] else col_id
+            col_display_name = f"{norm_model['name']} ({stage})"
 
             col_ops_dir = col_dir / "operators"
             col_op_entries: list[dict[str, Any]] = []
